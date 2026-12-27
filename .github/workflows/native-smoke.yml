@@ -18,10 +18,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-linux-android
-      - run: |
+      - name: Compile shared Rust core for emulator
+        working-directory: core
+        run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           cargo install cargo-ndk --version 3.5.4 --locked
-          cargo ndk -t x86_64 -p 26 -o android/app/src/main/jniLibs build --manifest-path core/Cargo.toml --release
+          cargo ndk -t x86_64 -p 26 -o "$GITHUB_WORKSPACE/android/app/src/main/jniLibs" build --release --locked
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.5.0'

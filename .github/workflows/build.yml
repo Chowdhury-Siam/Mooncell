@@ -16,6 +16,7 @@ jobs:
       - run: cargo test --locked --manifest-path core/Cargo.toml
       - run: python3 tests/workspace_persistence.py
       - run: python3 tests/release_plan_test.py
+      - run: python3 tests/windows_packaging.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -109,7 +110,27 @@ jobs:
           New-Item -ItemType Directory -Force windows/NativeBrowser/native | Out-Null
           Copy-Item core/target/x86_64-pc-windows-msvc/release/browser_core.dll windows/NativeBrowser/native/
       - name: Publish Windows application
-        run: dotnet publish windows/NativeBrowser/NativeBrowser.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained false -o artifacts/windows
+        run: dotnet publish windows/NativeBrowser/NativeBrowser.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -o artifacts/windows
+      - name: Bundle and verify Windows prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio C++ redistributables unavailable" }
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $crt) { throw "App-local x64 VC++ runtime unavailable" }
+          Copy-Item "$($crt.FullName)\*.dll" artifacts/windows/ -Force
+          foreach ($file in @('Mooncell.exe','browser_core.dll','hostfxr.dll','coreclr.dll','Microsoft.UI.Xaml.dll','vcruntime140.dll','Assets/Mooncell.ico')) {
+            if (-not (Test-Path "artifacts/windows/$file")) { throw "Required payload missing: $file" }
+          }
+          New-Item -ItemType Directory -Force artifacts/prerequisites | Out-Null
+          $bootstrapper = "artifacts/prerequisites/MicrosoftEdgeWebview2Setup.exe"
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $bootstrapper
+          $signature = Get-AuthenticodeSignature $bootstrapper
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?i)(CN|O)=Microsoft Corporation(,|$)') {
+            throw "WebView2 bootstrapper Microsoft signature verification failed"
+          }
       - name: Optional Windows executable signing
         if: github.event_name != 'pull_request'
         shell: pwsh
@@ -147,6 +168,38 @@ jobs:
             & $sign.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:PFX_PASSWORD (Get-Item artifacts/installer/*.exe).FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
+      - name: Verify installed Mooncell starts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = (Get-Item artifacts/installer/*.exe).FullName
+          $installDir = Join-Path $env:RUNNER_TEMP "Mooncell-Installed"
+          $installLog = Join-Path $PWD "windows-install.log"
+          $report = Join-Path $PWD "windows-startup.json"
+          $setup = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$installDir`"","/LOG=`"$installLog`"" -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
+          $exe = Join-Path $installDir "Mooncell.exe"
+          $process = Start-Process $exe -WorkingDirectory $installDir -ArgumentList '--startup-report',"`"$report`"" -PassThru
+          if (-not $process.WaitForExit(90000)) { Stop-Process -Id $process.Id -Force; throw "Installed app startup timed out" }
+          if (-not (Test-Path $report)) { throw "Installed app did not produce startup diagnostics (exit $($process.ExitCode))" }
+          Get-Content $report
+          $result = Get-Content $report -Raw | ConvertFrom-Json
+          if (-not $result.passed -or $process.ExitCode -ne 0) { throw "Installed app failed startup: $($result.error)" }
+      - name: Collect startup log
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA "NativeBrowser/diagnostics/startup.log"
+          if (Test-Path $log) { Copy-Item $log windows-startup.log }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: Mooncell-Windows-startup-diagnostics
+          path: |
+            windows-install.log
+            windows-startup.json
+            windows-startup.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: Mooncell-Windows-installer

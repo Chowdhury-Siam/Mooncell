@@ -200,9 +200,10 @@ internal sealed class BrowserWindow : Window
     private void ColorChanged(UISettings sender,object args){DispatcherQueue.TryEnqueue(()=>{if(!closed)RefreshPalette();});}
     private void ContrastChanged(AccessibilitySettings sender,object args){DispatcherQueue.TryEnqueue(()=>{if(!closed)RefreshPalette();});}
 
-    internal BrowserWindow(string? url=null,string? report=null) {
+    internal BrowserWindow(string? url=null,string? report=null,bool startupOnly=false) {
         startupUrl=url;smokeReport=report;
         Title="Mooncell";
+        try{AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory,"Assets","Mooncell.ico"));}catch(Exception e){StartupDiagnostics.Log("Window icon",e);}
         root.RowDefinitions.Add(new(){Height=GridLength.Auto});
         root.RowDefinitions.Add(new(){Height=GridLength.Auto});
         root.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
@@ -260,7 +261,12 @@ internal sealed class BrowserWindow : Window
         Shortcut(VirtualKey.Tab,async()=>{if(active!=null&&tabs.Count>1)await Select(tabs[(tabs.IndexOf(active)+1)%tabs.Count]);});
         Shortcut(VirtualKey.Tab,async()=>{if(active!=null&&tabs.Count>1)await Select(tabs[(tabs.IndexOf(active)+tabs.Count-1)%tabs.Count]);},VirtualKeyModifiers.Control|VirtualKeyModifiers.Shift);
         Shortcut(VirtualKey.E,ExtensionLauncher,VirtualKeyModifiers.Control|VirtualKeyModifiers.Shift);
-        root.Loaded+=async(_,_)=>{if(environment==null){if(smokeReport!=null)await RunSmoke(smokeReport);else await Run(Start);}};
+        bool launchStarted=false;
+        root.Loaded+=async(_,_)=>{
+            if(launchStarted)return;launchStarted=true;
+            if(smokeReport!=null){if(startupOnly)await RunStartupSmoke(smokeReport);else await RunSmoke(smokeReport);}
+            else await Run(async()=>{try{await Start();}catch(Exception error){StartupDiagnostics.Failure("Initialize browser",error);throw;}});
+        };
         maintenanceTimer.Tick+=async(_,_)=>{try{await UpdateSubscriptions();}catch{}};maintenanceTimer.Start();
         Closed+=(_,_)=>{closed=true;lastAnimatedTab=null;maintenanceTimer.Stop();uiSettings.ColorValuesChanged-=ColorChanged;accessibilitySettings.HighContrastChanged-=ContrastChanged;CloseExtensionSide();foreach(var download in liveDownloads.Values.ToList())try{download.Cancel();}catch{} foreach(var tab in tabs.Concat(parkedProfiles.Values.SelectMany(x=>x)).ToList())Dispose(tab);parkedProfiles.Clear();};
     }
@@ -362,6 +368,24 @@ internal sealed class BrowserWindow : Window
         catch(Exception e) { status.Text=e.Message; }
         finally {busy=false;}
     }
+    // A short installed-app smoke test: no external websites, no real user profile.
+    private async Task RunStartupSmoke(string report){
+        var results=new Dictionary<string,object>();
+        try{
+            await Start();
+            var engine=active?.View?.CoreWebView2??throw new InvalidOperationException("No web engine");
+            engine.NavigateToString("<html><title>Mooncell startup</title><body>OK</body></html>");
+            var deadline=DateTime.UtcNow.AddSeconds(20);
+            while(DateTime.UtcNow<deadline){
+                try{if(JsonSerializer.Deserialize<string>(await engine.ExecuteScriptAsync("document.title"))=="Mooncell startup"){
+                    results["passed"]=true;results["webview"]=true;break;
+                }}catch{}
+                await Task.Delay(200);
+            }
+            if(!results.ContainsKey("passed"))throw new InvalidOperationException("WebView2 did not render the startup test page");
+        }catch(Exception error){results["passed"]=false;results["error"]=error.ToString();StartupDiagnostics.Log("Startup smoke",error);}
+        finally{File.WriteAllText(report,JsonSerializer.Serialize(results));Close();}
+    }
     private async Task RunSmoke(string report){
         var results=new Dictionary<string,object>();
         try{
@@ -427,9 +451,11 @@ internal sealed class BrowserWindow : Window
     }
 
     private async Task Start() {
+        StartupDiagnostics.Log("Initialize data and Rust core");
         Directory.CreateDirectory(Core.Data);CleanupRetiredSync();
         var options=new CoreWebView2EnvironmentOptions{AreBrowserExtensionsEnabled=true};
         ReadFilters();
+        StartupDiagnostics.Log("Initialize WebView2");
         environment=await CoreWebView2Environment.CreateWithOptionsAsync(null,Path.Combine(Core.Data,"WebView"),options);
         var saved=Path.Combine(Core.Data,"profile.txt");
         if(File.Exists(saved)&&long.TryParse(File.ReadAllText(saved),out long id))profile=id;
@@ -440,7 +466,7 @@ internal sealed class BrowserWindow : Window
         if(owner>0&&profiles.Any(x=>x.GetProperty("id").GetInt64()==owner))profile=owner;
         await SwitchProfile(profile);
         if(Uri.TryCreate(startupUrl,UriKind.Absolute,out var u)&&(u.Scheme=="https"||u.Scheme=="http"))await RequestNewTab(u.ToString());
-        status.Text="Ready";
+        status.Text="Ready";StartupDiagnostics.Log("Browser ready");
     }
     private void CheckProfileSwitch(){
         if(tabs.Any(t=>t.Private))throw new InvalidOperationException("Close private tabs before switching profiles.");
@@ -958,7 +984,7 @@ internal sealed class BrowserWindow : Window
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.9","Mooncell",()=>{},false));
+                DialogRow("info","Version 0.8.10","Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
             if(selected=="profiles"){await Profiles();return;}

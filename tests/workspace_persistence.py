@@ -2,7 +2,11 @@
 import pathlib, re, sqlite3, tempfile, multiprocessing, os
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 source = (ROOT / "core/src/lib.rs").read_text()
-schema = re.search(r'db.execute_batch\("(.+?)"\)\?;', source, re.S).group(1)
+# The connection PRAGMAs and versioned schema are separate batches.
+# Select the actual schema by its WAL/CREATE TABLE content, not the first execute_batch.
+connection_sql = re.search(r'db.execute_batch\("(PRAGMA foreign_keys=ON;[^"]+)"\)\?;', source).group(1)
+schema_sql = re.search(r'db.execute_batch\("(PRAGMA journal_mode=WAL;\s*CREATE TABLE IF NOT EXISTS profiles[^"]+)"\)\?;', source, re.S).group(1)
+schema = connection_sql + "\n" + schema_sql
 global_query = re.search(r'fn all_tabs.*?db.prepare\("([^"]+)"\)', source, re.S).group(1)
 selection_sql = re.search(r'fn select_workspace.*?db.execute\("([^"]+)"', source, re.S).group(1)
 workspace_sql = re.search(r'fn select_workspace.*?db.execute\("INSERT INTO workspace_selection([^"]+)"',source,re.S).group(1)
@@ -36,6 +40,10 @@ def main():
         migration = re.search(r'db.execute_batch\("(BEGIN IMMEDIATE; DROP TABLE IF EXISTS sync_pending;[^"]+)"\)',source).group(1)
         db.executescript(migration)
         assert db.execute("PRAGMA user_version").fetchone()==(1,)
+        # Match the Rust v2 completion marker after the idempotent migration.
+        version = int(re.search(r'db.pragma_update\(None,"user_version",(\d+)\)\?;',source).group(1))
+        db.execute(f"PRAGMA user_version={version}")
+        assert db.execute("PRAGMA user_version").fetchone()==(2,)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('sync_state','sync_pending')").fetchall()
         assert db.execute("SELECT url FROM tabs WHERE id=?",(t,)).fetchone()==("https://example.org/",)
         assert db.execute("SELECT name FROM profiles WHERE id=2").fetchone()==("Work",)

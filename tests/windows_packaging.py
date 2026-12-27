@@ -1,0 +1,36 @@
+"""Static deployment contract checks (actual Windows installation is tested in CI)."""
+from pathlib import Path
+import struct
+import xml.etree.ElementTree as ET
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+project = ET.parse(ROOT / "windows/NativeBrowser/NativeBrowser.csproj")
+version = tomllib.loads((ROOT / "core/Cargo.toml").read_text())["package"]["version"]
+assert project.findtext(".//Version") == version
+assert project.findtext(".//WindowsPackageType") == "None"
+assert project.findtext(".//SelfContained") == "true"
+assert project.findtext(".//WindowsAppSDKSelfContained") == "true"
+icon = ROOT / "windows/NativeBrowser" / project.findtext(".//ApplicationIcon").replace("\\", "/")
+data = icon.read_bytes()
+reserved, kind, count = struct.unpack_from("<HHH", data)
+assert (reserved, kind) == (0, 1)
+sizes = set()
+for i in range(count):
+    width, height, _, _, _, _, size, offset = struct.unpack_from("<BBBBHHII", data, 6 + 16 * i)
+    assert size > 0 and offset + size <= len(data)
+    sizes.add((width or 256, height or 256))
+assert {(16, 16), (32, 32), (48, 48), (256, 256)} <= sizes
+assert project.findtext(".//ApplicationManifest") == "app.manifest"
+ET.parse(ROOT / "windows/NativeBrowser/app.manifest")
+setup = (ROOT / "windows/installer/NativeBrowser.iss").read_text()
+assert f'#define AppVersion "{version}"' in setup
+assert "SetupIconFile=" in setup and "PrepareToInstall" in setup and "MicrosoftEdgeWebview2Setup.exe" in setup
+assert "DefaultDirName={localappdata}\\Programs\\NativeBrowser" in setup
+assert "[UninstallDelete]" not in setup
+workflow = (ROOT / ".github/workflows/build.yml").read_text()
+assert "--self-contained true -p:WindowsAppSDKSelfContained=true" in workflow
+assert "Get-AuthenticodeSignature" in workflow
+assert workflow.index("Verify installed Mooncell starts") < workflow.index("name: Mooncell-Windows-installer")
+assert "--startup-report" in workflow
+print("PASS: Windows packaging, icon, version, installer/runtime and startup test contracts")

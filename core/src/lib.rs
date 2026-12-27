@@ -417,6 +417,40 @@ mod tests {
         }
         let _=std::fs::remove_file(path);
     }
+    #[test] fn startup_migrates_v0_v1_databases_without_losing_profiles_or_tabs(){
+        for old_version in [0,1] {
+            let path=std::env::temp_dir().join(format!("mooncell-schema-{}-{}.sqlite",std::process::id(),rand::random::<u64>()));
+            let filename=path.to_str().unwrap();
+            {
+                let old=Connection::open(filename).unwrap();
+                old.execute_batch("CREATE TABLE profiles(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE);
+                    CREATE TABLE tabs(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '');
+                    CREATE TABLE active_tabs(profile INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,tab INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE);
+                    INSERT INTO profiles(id,name) VALUES(1,'Personal'),(2,'Work');
+                    INSERT INTO tabs(id,profile,url,title) VALUES(10,2,'https://example.org/','Saved');
+                    INSERT INTO active_tabs(profile,tab) VALUES(2,10);").unwrap();
+                if old_version==0 {
+                    old.execute_batch("CREATE TABLE sync_state(dummy TEXT); CREATE TABLE sync_pending(dummy TEXT);").unwrap();
+                }
+                old.pragma_update(None,"user_version",old_version).unwrap();
+            }
+            {
+                let db=open(filename).unwrap();
+                assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),2);
+                assert_eq!(db.query_row("SELECT COUNT(*) FROM profiles",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+                assert_eq!(db.query_row("SELECT name FROM profiles WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"Work");
+                assert_eq!(db.query_row("SELECT title FROM tabs WHERE id=10 AND profile=2",[],|r|r.get::<_,String>(0)).unwrap(),"Saved");
+                assert_eq!(db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('sync_state','sync_pending')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+                assert_eq!(dispatch(&db,&json!({"op":"select_tab","profile":2,"id":10})).unwrap(),true);
+            }
+            {
+                let db=open(filename).unwrap();
+                assert_eq!(dispatch(&db,&json!({"op":"workspace_selection"})).unwrap(),json!({"profile":2,"id":10}));
+                assert_eq!(db.query_row("SELECT COUNT(*) FROM profiles",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+            }
+            let _=std::fs::remove_file(path);
+        }
+    }
     #[test] fn profile_isolation() {
         let db=open(":memory:").unwrap();
         let p=dispatch(&db,&json!({"op":"create_profile","name":"Work"})).unwrap();

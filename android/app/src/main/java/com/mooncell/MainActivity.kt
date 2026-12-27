@@ -1120,7 +1120,7 @@ class MainActivity : ComponentActivity() {
                     "settingsAbout" -> {
                         ChromeSection("App"){
                             ChromeRow("Default browser","Android system settings","settings"){safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))}}
-                            ChromeRow("Version","0.8.7","info",enabled=false){}
+                            ChromeRow("Version","0.8.8","info",enabled=false){}
                         }
                     }
                     "shortcuts" -> {

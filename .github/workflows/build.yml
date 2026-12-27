@@ -179,12 +179,43 @@ jobs:
           $setup = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$installDir`"","/LOG=`"$installLog`"" -PassThru -Wait
           if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
           $exe = Join-Path $installDir "Mooncell.exe"
-          $process = Start-Process $exe -WorkingDirectory $installDir -ArgumentList '--startup-report',"`"$report`"" -PassThru
-          if (-not $process.WaitForExit(90000)) { Stop-Process -Id $process.Id -Force; throw "Installed app startup timed out" }
-          if (-not (Test-Path $report)) { throw "Installed app did not produce startup diagnostics (exit $($process.ExitCode))" }
-          Get-Content $report
-          $result = Get-Content $report -Raw | ConvertFrom-Json
-          if (-not $result.passed -or $process.ExitCode -ne 0) { throw "Installed app failed startup: $($result.error)" }
+          $started = Get-Date
+          Write-Host "Runner interactive=$([Environment]::UserInteractive), session=$((Get-Process -Id $PID).SessionId)"
+          $werKey = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Mooncell.exe'
+          $dumpDir = Join-Path $PWD 'windows-crash-dumps'
+          $werCreated = $false
+          try {
+            if (-not (Test-Path $werKey)) {
+              New-Item -ItemType Directory -Path $dumpDir -Force | Out-Null
+              New-Item -Path $werKey -Force | Out-Null
+              $werCreated = $true
+              New-ItemProperty -Path $werKey -Name DumpFolder -PropertyType ExpandString -Value $dumpDir -Force | Out-Null
+              New-ItemProperty -Path $werKey -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+              New-ItemProperty -Path $werKey -Name DumpCount -PropertyType DWord -Value 2 -Force | Out-Null
+            }
+          } catch { Write-Warning "Could not enable optional crash minidump: $_" }
+          try {
+            $process = Start-Process $exe -WorkingDirectory $installDir -ArgumentList '--startup-report',"`"$report`"" -PassThru
+            if (-not $process.WaitForExit(90000)) { Stop-Process -Id $process.Id -Force; throw "Installed app startup timed out" }
+            $exitHex = '0x{0:X8}' -f $process.ExitCode
+            if (-not (Test-Path $report)) { throw "Installed app did not produce startup diagnostics (exit $($process.ExitCode), $exitHex)" }
+            Get-Content $report
+            $result = Get-Content $report -Raw | ConvertFrom-Json
+            if (-not $result.passed -or $process.ExitCode -ne 0) { throw "Installed app failed startup (exit $exitHex): $($result.error)" }
+          } catch {
+            if (Test-Path "$report.stage.json") { Write-Host "Last startup stage:"; Get-Content "$report.stage.json" }
+            $log = Join-Path $env:LOCALAPPDATA "NativeBrowser/diagnostics/startup.log"
+            if (Test-Path $log) { Write-Host "Application startup log:"; Get-Content $log -Tail 100 }
+            try {
+              $events = @(Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$started.AddSeconds(-5); Id=@(1000,1001,1026)} -ErrorAction SilentlyContinue |
+                Where-Object { $_.Message -match 'Mooncell\.exe' })
+              $events | Format-List TimeCreated, Id, ProviderName, Message | Out-File windows-crash-events.txt -Encoding utf8
+              if (Test-Path windows-crash-events.txt) { Get-Content windows-crash-events.txt }
+            } catch { Write-Warning "Could not read application crash events: $_" }
+            throw
+          } finally {
+            if ($werCreated) { Remove-Item -Path $werKey -Recurse -Force -ErrorAction SilentlyContinue }
+          }
       - name: Collect startup log
         if: failure()
         shell: pwsh
@@ -199,6 +230,9 @@ jobs:
             windows-install.log
             windows-startup.json
             windows-startup.log
+            windows-startup.json.stage.json
+            windows-crash-events.txt
+            windows-crash-dumps/*.dmp
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:

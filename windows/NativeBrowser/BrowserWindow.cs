@@ -958,7 +958,7 @@ internal sealed class BrowserWindow : Window
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.8","Mooncell",()=>{},false));
+                DialogRow("info","Version 0.8.9","Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
             if(selected=="profiles"){await Profiles();return;}

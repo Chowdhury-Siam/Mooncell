@@ -1,0 +1,14 @@
+name = "native-browser-sync"
+main = "src/index.mjs"
+compatibility_date = "2025-01-15"
+[[kv_namespaces]]
+binding = "SYNC_DATA"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[[durable_objects.bindings]]
+name = "SYNC_SLOT"
+class_name = "SyncSlot"
+
+[[migrations]]
+tag = "sync-v1"
+new_sqlite_classes = ["SyncSlot"]

@@ -121,9 +121,13 @@ jobs:
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $crt) { throw "App-local x64 VC++ runtime unavailable" }
           Copy-Item "$($crt.FullName)\*.dll" artifacts/windows/ -Force
-          foreach ($file in @('Mooncell.exe','browser_core.dll','hostfxr.dll','coreclr.dll','Microsoft.UI.Xaml.dll','vcruntime140.dll','Assets/Mooncell.ico')) {
+          foreach ($file in @('Mooncell.exe','browser_core.dll','hostfxr.dll','coreclr.dll','Microsoft.UI.Xaml.dll','Mooncell.pri','resources.pri','vcruntime140.dll','Assets/Mooncell.ico')) {
             if (-not (Test-Path "artifacts/windows/$file")) { throw "Required payload missing: $file" }
           }
+          # The generated app index must be nonempty and distinguishable from runtime PRIs.
+          if ((Get-Item artifacts/windows/Mooncell.pri).Length -le 0) { throw "App PRI is empty" }
+          Get-ChildItem artifacts/windows -Recurse -File -Include *.pri,*.xbf |
+            Select-Object FullName,Length | Format-Table -AutoSize
           New-Item -ItemType Directory -Force artifacts/prerequisites | Out-Null
           $bootstrapper = "artifacts/prerequisites/MicrosoftEdgeWebview2Setup.exe"
           Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $bootstrapper
@@ -179,6 +183,19 @@ jobs:
           $setup = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$installDir`"","/LOG=`"$installLog`"" -PassThru -Wait
           if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
           $exe = Join-Path $installDir "Mooncell.exe"
+          # Verify the installed tree matches the actual published payload, including
+          # resource indexes and XBFs, before attempting to start WinUI.
+          $publishedDir = (Resolve-Path artifacts/windows).Path
+          $publishedFiles = @(Get-ChildItem $publishedDir -Recurse -File)
+          foreach ($file in $publishedFiles) {
+            $relative = [IO.Path]::GetRelativePath($publishedDir, $file.FullName)
+            $installed = Join-Path $installDir $relative
+            if (-not (Test-Path -LiteralPath $installed -PathType Leaf)) { throw "Installer omitted $relative" }
+            if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
+              throw "Installed payload differs: $relative"
+            }
+          }
+          Write-Host "Verified $($publishedFiles.Count) installed payload files"
           $started = Get-Date
           Write-Host "Runner interactive=$([Environment]::UserInteractive), session=$((Get-Process -Id $PID).SessionId)"
           $werKey = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Mooncell.exe'
@@ -216,6 +233,21 @@ jobs:
           } finally {
             if ($werCreated) { Remove-Item -Path $werKey -Recurse -Force -ErrorAction SilentlyContinue }
           }
+      - name: Decode native startup crash when debugger is available
+        if: failure()
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $dump = Get-ChildItem windows-crash-dumps -Filter *.dmp -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $cdb = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/Debuggers/x64/cdb.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $dump -or -not $cdb) {
+            Write-Host "No optional WER dump or Windows SDK debugger available"
+            exit 0
+          }
+          & $cdb.FullName -z $dump.FullName -c '.symfix; !analyze -v; .exr -1; k; q' 2>&1 |
+            Tee-Object -FilePath windows-native-stack.txt
+          if ($LASTEXITCODE -ne 0) { Write-Warning "Optional debugger returned $LASTEXITCODE" }
+          exit 0
       - name: Collect startup log
         if: failure()
         shell: pwsh
@@ -232,6 +264,7 @@ jobs:
             windows-startup.log
             windows-startup.json.stage.json
             windows-crash-events.txt
+            windows-native-stack.txt
             windows-crash-dumps/*.dmp
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4

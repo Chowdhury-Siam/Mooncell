@@ -1,0 +1,165 @@
+name: Build Mooncell
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path core/Cargo.toml
+      - run: python3 tests/workspace_persistence.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test sync-worker/src/index.test.mjs
+      - run: node --test android/app/src/main/assets/blocker/rules.test.cjs
+      - run: node --check android/app/src/main/assets/blocker/background.js
+      - run: node --check android/app/src/main/assets/blocker/cosmetic.js
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet run --project tests/WindowsFilters/WindowsFilters.csproj
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-37.2" "build-tools;36.0.0" "ndk;28.2.13676358"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Compile shared Rust core for Android
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          cargo install cargo-ndk --version 3.5.4 --locked
+          cargo ndk -t arm64-v8a -p 26 -o android/app/src/main/jniLibs build --manifest-path core/Cargo.toml --release
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.0'
+      - name: Assemble Android APK
+        working-directory: android
+        run: gradle --no-daemon :app:assembleDebug :app:lintDebug
+      - name: Build optional signed release
+        if: github.event_name != 'pull_request'
+        working-directory: android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          BROWSER_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BROWSER_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BROWSER_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then echo "No release signing key; debug APK is available."; exit 0; fi
+          export BROWSER_KEYSTORE="$RUNNER_TEMP/native-browser-release.jks"
+          trap 'rm -f "$BROWSER_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$BROWSER_KEYSTORE"
+          gradle --no-daemon :app:assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mooncell-Android-arm64-release
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mooncell-Android-arm64-debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Compile shared Rust core for Windows
+        shell: pwsh
+        run: |
+          cargo build --manifest-path core/Cargo.toml --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force windows/NativeBrowser/native | Out-Null
+          Copy-Item core/target/x86_64-pc-windows-msvc/release/browser_core.dll windows/NativeBrowser/native/
+      - name: Publish Windows application
+        run: dotnet publish windows/NativeBrowser/NativeBrowser.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained false -o artifacts/windows
+      - name: Optional Windows executable signing
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_BASE64) { Write-Host "Unsigned Windows package"; exit 0 }
+          $pfx = Join-Path $env:RUNNER_TEMP "native-browser-signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx,[Convert]::FromBase64String($env:PFX_BASE64))
+            $sign = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            & $sign.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:PFX_PASSWORD artifacts/windows/Mooncell.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+          & $iscc windows/installer/NativeBrowser.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Optional Windows installer signing
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_BASE64) { exit 0 }
+          $pfx = Join-Path $env:RUNNER_TEMP "native-browser-signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx,[Convert]::FromBase64String($env:PFX_BASE64))
+            $sign = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            & $sign.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:PFX_PASSWORD (Get-Item artifacts/installer/*.exe).FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mooncell-Windows-installer
+          path: artifacts/installer/*.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mooncell-Windows-x64
+          path: artifacts/windows/
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [core, android, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+      - name: Prepare release files
+        run: |
+          mkdir -p dist
+          cp release-artifacts/Mooncell-Android-arm64-debug/*.apk dist/Mooncell-Android-arm64-debug.apk
+          if [ -d release-artifacts/Mooncell-Android-arm64-release ]; then cp release-artifacts/Mooncell-Android-arm64-release/*.apk dist/Mooncell-Android-arm64-release.apk; fi
+          cp release-artifacts/Mooncell-Windows-installer/*.exe dist/
+          (cd release-artifacts/Mooncell-Windows-x64 && zip -qr ../../dist/Mooncell-Windows-x64.zip .)
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true

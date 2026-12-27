@@ -1,5 +1,4 @@
 using Windows.UI;
-using Windows.UI.ViewManagement;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 namespace NativeBrowser;
@@ -14,12 +13,10 @@ internal sealed class MaterialPalette
         (byte)Math.Round(source.B+(accent.B-source.B)*ratio));
     internal readonly SolidColorBrush Surface=new(), Container=new(), Selected=new(), OnSurface=new(), OnSelected=new(), Outline=new(), Primary=new(), OnPrimary=new(), SecondaryContainer=new(), OnSecondaryContainer=new();
     internal bool HighContrast{get;private set;}
-    internal void Update(ElementTheme theme){
-        var ui=new UISettings();
-        var accessibility=new AccessibilitySettings();
-        HighContrast=accessibility.HighContrast;
+    internal void Update(ElementTheme theme,AppearanceSnapshot appearance){
+        HighContrast=appearance.HighContrast;
         bool dark=theme==ElementTheme.Dark;
-        var accent=ui.GetColorValue(UIColorType.Accent);
+        var accent=appearance.Accent;
         Surface.Color=Blend(dark?RGB(18,19,23):RGB(249,249,252),accent,.04);
         Container.Color=Blend(dark?RGB(30,31,36):RGB(237,238,243),accent,.09);
         Selected.Color=Blend(dark?RGB(52,54,65):RGB(218,225,246),accent,.23);

@@ -1,0 +1,46 @@
+# Mooncell v0.8.7
+
+Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
+
+| Platform | UI | Engine |
+|---|---|---|
+| Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
+| Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.7 — Portable workspace & native polish
+
+- **Settings → Backup & Restore → Complete browser backup**: export all regular profiles, choose sections, validate/password-unlock a backup, preview counts and restore into isolated profiles. Existing populated profiles are retained, name collisions are renamed, and the empty factory profile can optionally be replaced.
+- Shared authenticated AES-256-GCM workspace format with PBKDF2-HMAC-SHA256 (600,000 iterations). Restore remaps profile/tab identifiers and commits all database records transactionally; optional file restoration uses generated safe filenames and cleans created files on database failure.
+- Android supports saved Mooncell vault entries and explicit app-specific site preferences; Windows uses the WebView2 cookie API for eligible cookie records. Engine-only storage and device-bound credentials are not portable.
+- Compact Material 3-inspired native rows, spring press/entrance transitions, consistent Android confirmation dialogs, focus styling, improved Windows dialogs, bounded asynchronous Android thumbnail compression, reduced database initialization, and attempted suspended Windows profile caching. No engine replacement or new extension support.
+
+See [Backup & Restore](docs/BACKUP.md) for limits and test instructions.
+
+## v0.8.6 — Drag to reorder and navigation repair
+
+- Long-press a tab preview, drag it to another position, and release. The order is saved atomically in SQLite for regular tabs; private tabs remain memory-only. Drag near a grid edge to scroll. Pinned and private tabs stay in their respective groups; dragging never transfers a tab to a different profile.
+- Corrected an empty conditional branch that prevented full-page Settings, Profiles, History, and other native panels from rendering.
+- Windows UI is unchanged; the shared Rust tab-order storage also supplies ordered regular tab lists.
+
+## v0.8.5 — Compact Android tab overview
+
+The oversized title, search bar and separate filter rows are replaced by a single top toolbar. All/regular/private modes, the live tab count, profile dropdown, search and return controls remain available. Search expands only when activated. The tab preview grid starts immediately below the toolbar. Windows is unchanged.
+
+## v0.8.4 — WebView migration
+
+- Android no longer bundles GeckoView or an add-on runtime. System WebView requires a provider exposing AndroidX WebKit `MULTI_PROFILE` (including multiprocess support). On unsupported providers Mooncell refuses to load sites instead of mixing profiles.
+- Separate named WebView profiles; recently active views remain live across profile switches. No process handoff, app close or restart. Each profile has a configurable 1–12 tab limit; the global pool is bounded to 12, with additional eviction under memory pressure.
+- Profiles, open URLs, titles, tab selection, settings, bookmarks and history remain in the existing Rust SQLite database. Force stop restores saved URL records, not running JavaScript, unsaved forms or all navigation history.
+- Gecko cookies, passwords and extension data cannot be converted into WebView state. The old files and encrypted login vault are retained; sign in again. Android system autofill replaces Gecko-specific save/fill prompts.
+- The Android extension manager is removed. Windows stays on its existing WebView2 implementation, including its optional extension manager.
+- Basic native request blocking and optional Rust network matcher remain. WebView's interception is more limited than Gecko extensions: resource types are inferred, cosmetic filtering, WebSocket and service-worker interception are not guaranteed; no scriptlets.
+- Downloads support direct HTTP(S) GET using the named profile's cookies. Redirected, POST and blob downloads may fail; anonymous HTTPS range resume remains validator checked. Private profiles are unique disposable on-disk WebView profiles, with cleanup at close and next startup. They are not a guarantee of disk-free private browsing.
+- Existing expressive UI, top/bottom address bar, search provider settings, profile chooser, all-profile tab cards, encrypted backup and local bookmarks retained. No automatic multi-device sync.
+
+## GitHub Actions
+
+Extract the source into your repository root (including `.github`), commit and push. Run **Build Mooncell**. The workflow builds Android ARM64 and Windows x64 packages. For Android tests, run **Native runtime smoke tests** on a provider exposing multi-profile. Windows needs x64 .NET 8 Desktop Runtime, Windows App Runtime 1.8 and Evergreen WebView2 Runtime. Release/signing options: [docs/RELEASING.md](docs/RELEASING.md).
+
+## Validation boundaries
+
+Android APK compilation and signature checks can be performed locally; runtime behavior must be tested on a physical device or suitable emulator. The CI smoke tests verify local WebView navigation, native Rust calls, isolated profile cookies, same-PID switching and force-stop restoration. Windows needs its own native CI and runtime test. This is a development release, not a security audit or performance benchmark.

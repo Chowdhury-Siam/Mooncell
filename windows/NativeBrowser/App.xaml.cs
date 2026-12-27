@@ -26,7 +26,7 @@ public partial class App : Application
                 arguments.FirstOrDefault() == "--startup-report");
             StartupDiagnostics.Mark("Activate main window");
             window.Activate();
-            StartupDiagnostics.Log("Main window activated");
+            StartupDiagnostics.Mark("Main window activated; awaiting first XAML layout");
         }
         catch (Exception error)
         {

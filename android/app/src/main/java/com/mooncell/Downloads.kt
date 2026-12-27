@@ -27,7 +27,11 @@ object Downloads {
     fun cancel(id:Long){jobs[id]?.set(2)}
     fun pause(id:Long){jobs[id]?.compareAndSet(0,1)}
     fun pauseAll(){jobs.values.forEach{it.compareAndSet(0,1)}}
-    private fun service(activity:MainActivity){runCatching{ContextCompat.startForegroundService(activity,Intent(activity,DownloadService::class.java))}.onFailure{activity.toast("Background service unavailable; keep the browser open")}}
+    private fun service(activity:MainActivity){
+        runCatching{ContextCompat.startForegroundService(activity,Intent(activity,DownloadService::class.java))}
+            .onSuccess{activity.requestDownloadNotifications()}
+            .onFailure{activity.toast("Background service unavailable; keep the browser open")}
+    }
     private fun clearResume(profile:Long,id:Long){NativeCore.call("download_resume_clear","profile" to profile,"id" to id)}
     fun clearPrivate(){privateRecords.clear()}
     fun list(profile:Long, privateMode:Boolean):List<JSONObject> =

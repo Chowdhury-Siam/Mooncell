@@ -46,3 +46,22 @@ try{
     Check(File.Exists(Path.Combine(copy,"main.js"))&&Directory.Exists(Path.Combine(copy,"_locales"))&&!Directory.Exists(Path.Combine(copy,"_metadata")),"unpacked managed copy");
     Check(File.Exists(Path.Combine(folder,"_metadata","verified_contents.json")),"Chrome original unchanged");
 }finally{Directory.Delete(fixture,true);}
+
+// Simulate restricted desktop WinRT subscriptions and getters without a GUI session.
+var appearanceErrors=0;var optionalCleanup=0;
+void AppearanceFailure(Exception error){
+    Check(error.HResult==unchecked((int)0x80070490),"unavailable desktop setting HRESULT");
+    appearanceErrors++;
+}
+void Unavailable()=>throw new System.Runtime.InteropServices.COMException("Unavailable",unchecked((int)0x80070490));
+var accentSubscribed=OptionalAppearance.Try(()=>{},AppearanceFailure);
+var contrastSubscribed=OptionalAppearance.Try(Unavailable,AppearanceFailure);
+Check(accentSubscribed&&!contrastSubscribed,"independent appearance subscriptions");
+if(accentSubscribed)Check(OptionalAppearance.Try(()=>optionalCleanup++,AppearanceFailure),"successful event cleanup");
+if(contrastSubscribed)OptionalAppearance.Try(()=>optionalCleanup++,AppearanceFailure);
+Check(optionalCleanup==1,"skip unregistered event cleanup");
+var fallback=OptionalAppearance.Read<bool>(()=>{Unavailable();return false;},()=>true,AppearanceFailure);
+Check(fallback,"contrast fallback is used after provider failure");
+var primary=OptionalAppearance.Read(()=>42,()=>0,AppearanceFailure);
+Check(primary==42&&appearanceErrors==2,"working provider preserved");
+Check(!OptionalAppearance.Try(Unavailable,AppearanceFailure),"event unsubscribe failure does not escape");

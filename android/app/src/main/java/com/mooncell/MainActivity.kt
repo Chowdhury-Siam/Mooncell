@@ -372,6 +372,22 @@ class MainActivity : ComponentActivity() {
     private val permissionPicker=registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){ result->
         pendingPermission?.invoke(result.isNotEmpty()&&result.values.all{it});pendingPermission=null
     }
+    private val downloadNotificationPicker=registerForActivityResult(ActivityResultContracts.RequestPermission()){ granted->
+        if(!granted)notifyUser("Downloads will continue; progress is available in Downloads")
+    }
+    // Ask only on a user-initiated download, once per installation. Do not
+    // request permission while a website permission prompt or background task is active.
+    internal fun requestDownloadNotifications(){
+        if(android.os.Build.VERSION.SDK_INT<33||
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED||
+            !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)||
+            pendingPermission!=null||pendingFile!=null)return
+        val prefs=getPreferences(MODE_PRIVATE)
+        val key="download_notifications_requested"
+        if(prefs.getBoolean(key,false))return
+        runCatching{downloadNotificationPicker.launch(android.Manifest.permission.POST_NOTIFICATIONS)}
+            .onSuccess{prefs.edit().putBoolean(key,true).apply()}
+    }
     private val exportPicker=registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")){ uri ->
         val password=backupPassword;backupPassword=""
         if(uri!=null){val p=profile;backupBusy=true
@@ -1120,7 +1136,7 @@ class MainActivity : ComponentActivity() {
                     "settingsAbout" -> {
                         ChromeSection("App"){
                             ChromeRow("Default browser","Android system settings","settings"){safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))}}
-                            ChromeRow("Version","0.8.8","info",enabled=false){}
+                            ChromeRow("Version","0.8.9","info",enabled=false){}
                         }
                     }
                     "shortcuts" -> {

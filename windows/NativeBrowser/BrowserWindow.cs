@@ -143,7 +143,7 @@ internal sealed class BrowserWindow : Window
             if(owner==profile&&!closed)await execute(localFilters.Script(uri,selected));
         }catch{}
     }
-    private Task ApplyCosmetics(CoreWebView2 engine)=>Uri.TryCreate(engine.Source,UriKind.Absolute,out var uri)?ApplyCosmetics(uri,engine.ExecuteScriptAsync):Task.CompletedTask;
+    private Task ApplyCosmetics(CoreWebView2 engine)=>Uri.TryCreate(engine.Source,UriKind.Absolute,out var uri)?ApplyCosmetics(uri,async script=>await engine.ExecuteScriptAsync(script)):Task.CompletedTask;
     private string ExtensionIndex=>Path.Combine(Core.Data,$"extensions-{profile}.json");
     private Dictionary<string,string> ExtensionFolders(){
         try{return File.Exists(ExtensionIndex)?JsonSerializer.Deserialize<Dictionary<string,string>>(File.ReadAllText(ExtensionIndex))??new():new();}
@@ -518,11 +518,18 @@ internal sealed class BrowserWindow : Window
         if(t==null||t.Private||engine==null||t.Url=="about:blank")return;
         string key=$"{p}:{t.Id}:{url}";long now=Environment.TickCount64;if(key==lastPreviewKey&&now-lastPreviewTime<1400)return;lastPreviewKey=key;lastPreviewTime=now;
         try{
-            using var stream=new MemoryStream();
+            // WinUI WebView2 is projected through WinRT, not the desktop .NET API.
+            using var stream=new Windows.Storage.Streams.InMemoryRandomAccessStream();
             await engine.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Jpeg,stream);
-            if(closed||profile!=p||active!=t||t.Url!=url||!tabs.Contains(t)||stream.Length>3*1024*1024)return;
+            if(closed||profile!=p||active!=t||t.Url!=url||!tabs.Contains(t)||stream.Size==0||stream.Size>3*1024*1024)return;
+            uint size=(uint)stream.Size;
+            using var reader=new Windows.Storage.Streams.DataReader(stream.GetInputStreamAt(0));
+            if(await reader.LoadAsync(size)!=size)return;
+            var bytes=new byte[(int)size];reader.ReadBytes(bytes);
+            // The user may have switched profiles while awaiting the stream read.
+            if(closed||profile!=p||active!=t||t.Url!=url||!tabs.Contains(t))return;
             var path=PreviewPath(p,t.Id);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await File.WriteAllBytesAsync(path,stream.ToArray());
+            await File.WriteAllBytesAsync(path,bytes);
         }catch{/* Preview is optional; the durable tab record is independent. */}
     }
     private record WorkspaceTab(long Id,long Owner,string Profile,string Url,string Title,bool Private,bool Pinned);
@@ -653,7 +660,7 @@ internal sealed class BrowserWindow : Window
                 frame.DOMContentLoaded+=async(_,_)=>
                 {
                     if(owner!=profile||!blockAds||filters==null||!Uri.TryCreate(destination,UriKind.Absolute,out var uri)||uri.Scheme is not ("http" or "https"))return;
-                    await ApplyCosmetics(uri,frame.ExecuteScriptAsync);
+                    await ApplyCosmetics(uri,async script=>await frame.ExecuteScriptAsync(script));
                 };
             };
             engine.PermissionRequested+=async(_,e)=>{if(owner!=profile){e.State=CoreWebView2PermissionState.Deny;return;}await Permission(t,e);};
@@ -951,7 +958,7 @@ internal sealed class BrowserWindow : Window
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.7","Mooncell",()=>{},false));
+                DialogRow("info","Version 0.8.8","Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
             if(selected=="profiles"){await Profiles();return;}

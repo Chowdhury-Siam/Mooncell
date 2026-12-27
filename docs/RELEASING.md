@@ -17,5 +17,10 @@ Keep the original keystore and passwords backed up securely. A release signed wi
 
 Signing requires a valid certificate compatible with SignTool file-based signing. Certain hardware-protected certificates need a different workflow. If no secrets are configured, CI uploads unsigned Windows binaries/installer and the debug Android APK; Windows may warn about unsigned packages.
 
-## First release
-Run builds and manual tests before tagging. Then create a tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`). The release job publishes a pre-release, not a stable daily-use browser. Do not overwrite a published version; bump the version and tag for fixes.
+## Automatic stable releases
+
+Push to `main` or manually run **Build Mooncell** on `main`. Once the core, Android and Windows jobs pass, the release job reads the stable version from `core/Cargo.toml`, checks the Android and Windows version strings, and publishes a normal (non-prerelease) GitHub Release with the APK, Windows installer and Windows application ZIP. It creates the matching `vX.Y.Z` tag at the exact tested commit if needed. Explicit matching version tags are still supported.
+
+Published releases are never modified or replaced. Further commits with the same version still build artifacts but skip publishing. Increase the application version for the next stable release. A tag pointing at a different commit or a mismatched version is rejected rather than overwritten. Pull requests and other branches cannot publish. The repository must allow its Actions token to create releases and tags.
+
+Without signing secrets, the Android asset is a debug-signed APK and Windows binaries are unsigned; a stable GitHub release classification does not certify runtime quality or code-signing status.

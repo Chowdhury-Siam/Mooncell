@@ -1,0 +1,431 @@
+use rusqlite::{params, Connection, OptionalExtension};
+mod backup;
+mod workspace_backup;
+mod filters;
+mod advanced;
+use serde_json::{json, Value};
+use std::{ffi::{c_char, CStr, CString}, panic::catch_unwind};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn open(path: &str) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    // Schema is installed once per database, not on every address/title event.
+    let installed:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
+    if installed>=2{return Ok(db)}
+    db.execute_batch("PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS tabs(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '', visited INTEGER NOT NULL DEFAULT (unixepoch()));
+        CREATE TABLE IF NOT EXISTS bookmarks(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',UNIQUE(profile,url));
+        CREATE TABLE IF NOT EXISTS shortcuts(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,title TEXT NOT NULL,UNIQUE(profile,url));
+        CREATE TABLE IF NOT EXISTS preferences(profile INTEGER REFERENCES profiles(id) ON DELETE CASCADE,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(profile,key));
+        CREATE TABLE IF NOT EXISTS active_tabs(profile INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,tab INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS workspace_selection(singleton INTEGER PRIMARY KEY CHECK(singleton=1),tab INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS tab_meta(tab INTEGER PRIMARY KEY REFERENCES tabs(id) ON DELETE CASCADE,group_name TEXT NOT NULL DEFAULT '',pinned INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS tab_order(tab INTEGER PRIMARY KEY REFERENCES tabs(id) ON DELETE CASCADE,position INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS downloads(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,name TEXT NOT NULL,path TEXT NOT NULL,status TEXT NOT NULL,received INTEGER NOT NULL DEFAULT 0,total INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS filter_subscriptions(profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,body TEXT NOT NULL,updated INTEGER NOT NULL,PRIMARY KEY(profile,url));
+        CREATE TABLE IF NOT EXISTS filter_lists(profile INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,rules TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS download_resume(id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,url TEXT NOT NULL,etag TEXT NOT NULL,partial TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS tabs_profile ON tabs(profile,id);
+        CREATE INDEX IF NOT EXISTS history_profile ON history(profile,id);
+        INSERT INTO profiles(name) SELECT 'Personal' WHERE NOT EXISTS(SELECT 1 FROM profiles);")?;
+    // Remove only the retired sync metadata, never the actual profiles,
+    // preferences, bookmarks or tabs. Backups keep their original format.
+    let version:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
+    if version<1 {
+        db.execute_batch("BEGIN IMMEDIATE; DROP TABLE IF EXISTS sync_pending; DROP TABLE IF EXISTS sync_state; PRAGMA user_version=1; COMMIT;")?;
+    }
+    db.pragma_update(None,"user_version",2)?;
+    Ok(db)
+}
+fn str_arg<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key].as_str().ok_or_else(|| format!("Missing string: {key}").into())
+}
+fn int_arg(v: &Value, key: &str) -> Result<i64> {
+    v[key].as_i64().ok_or_else(|| format!("Missing integer: {key}").into())
+}
+// Single authoritative catalog used by both native clients and backup validation.
+const SEARCH_ENGINES:&[(&str,&str,&str,&str)]=&[
+    ("duckduckgo","DuckDuckGo","https://duckduckgo.com/","q"),
+    ("google","Google","https://www.google.com/search","q"),
+    ("bing","Bing","https://www.bing.com/search","q"),
+    ("yahoo","Yahoo","https://search.yahoo.com/search","p"),
+    ("brave","Brave Search","https://search.brave.com/search","q"),
+    ("ecosia","Ecosia","https://www.ecosia.org/search","q"),
+    ("startpage","Startpage","https://www.startpage.com/sp/search","query"),
+    ("qwant","Qwant","https://www.qwant.com/","q"),
+    ("mojeek","Mojeek","https://www.mojeek.com/search","q"),
+    ("yandex","Yandex","https://yandex.com/search/","text"),
+    ("custom","Custom","",""),
+];
+fn address(input: &str) -> String { resolve(input,"duckduckgo", "") }
+fn resolve(input: &str, engine: &str, custom: &str) -> String {
+    let s = input.trim();
+    if s.is_empty() || s == "about:blank" { return "about:blank".into(); }
+    let candidate = if s.contains("://") { s.to_owned() } else if !s.contains(char::is_whitespace) && (s.contains('.') || s.starts_with("localhost")) { format!("https://{s}") } else { String::new() };
+    if let Ok(u) = url::Url::parse(&candidate) {
+        if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() { return u.to_string(); }
+    }
+    if engine=="custom" {
+        if let Some((left,right)) = custom.split_once("{query}") {
+            let encoded:String=url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
+            let candidate=format!("{left}{encoded}{right}");
+            if let Ok(u)=url::Url::parse(&candidate) {if u.scheme()=="https"&&u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none(){return u.into();}}
+        }
+    }
+    let (_,_,base,key)=SEARCH_ENGINES.iter().find(|(id,_,_,_)|*id==engine&&*id!="custom").copied().unwrap_or(SEARCH_ENGINES[0]);
+    let mut u = url::Url::parse(base).unwrap();
+    u.query_pairs_mut().append_pair(key, s);
+    u.into()
+}
+fn rows(db: &Connection, sql: &str, p: i64) -> Result<Value> {
+    let mut stmt = db.prepare(sql)?;
+    let values = stmt.query_map([p], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"url":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!(values))
+}
+fn preference(db:&Connection,p:i64,key:&str)->Result<String>{
+    Ok(db.query_row("SELECT value FROM preferences WHERE profile=? AND key=?",params![p,key],|r|r.get(0)).optional()?.unwrap_or_else(|| match key {"search"=>"duckduckgo","theme"=>"system","tracking"=>"true","ad_block"=>"false","advanced_block"=>"false","javascript"=>"true","tab_limit"=>"3","https_only"=>"false","toolbar"=>"bottom","passwords"=>"false",_=>""}.into()))
+}
+fn valid_setting(key:&str,value:&str)->bool {
+    match key {
+        "search"=>SEARCH_ENGINES.iter().any(|(id,_,_,_)|*id==value),
+        "theme"=>matches!(value,"light"|"dark"|"system"),
+        "tracking"|"ad_block"|"advanced_block"|"javascript"|"https_only"|"passwords"=>matches!(value,"true"|"false"),
+        "tab_limit"=>value.parse::<u8>().is_ok_and(|n|(1..=12).contains(&n)),
+        "toolbar"=>matches!(value,"top"|"bottom"),
+        "homepage"=>value.is_empty() || web_url(value),
+        "custom_search"=>value.len()<2048 && value.contains("{query}") && url::Url::parse(&value.replace("{query}","test")).is_ok_and(|u|u.scheme()=="https"&&u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none()),
+        _=>false
+    }
+}
+fn web_url(value:&str)->bool {
+    value.len()<=8192 && url::Url::parse(value).is_ok_and(|u|matches!(u.scheme(),"http"|"https")&&u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none())
+}
+fn tabs(db:&Connection,p:i64)->Result<Value>{
+    let mut stmt=db.prepare("SELECT t.id,t.url,t.title,COALESCE(m.group_name,''),COALESCE(m.pinned,0) FROM tabs t LEFT JOIN tab_meta m ON m.tab=t.id LEFT JOIN tab_order o ON o.tab=t.id WHERE t.profile=? ORDER BY COALESCE(m.pinned,0) DESC,o.position IS NULL,o.position,t.id")?;
+    let values=stmt.query_map([p],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"url":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"group":r.get::<_,String>(3)?,"pinned":r.get::<_,i64>(4)?!=0})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!(values))
+}
+fn all_tabs(db:&Connection)->Result<Value>{
+    let mut stmt=db.prepare("SELECT t.id,t.profile,p.name,t.url,t.title,COALESCE(m.group_name,''),COALESCE(m.pinned,0),COALESCE(w.tab=t.id,0) FROM tabs t JOIN profiles p ON p.id=t.profile LEFT JOIN tab_meta m ON m.tab=t.id LEFT JOIN tab_order o ON o.tab=t.id LEFT JOIN workspace_selection w ON w.singleton=1 ORDER BY COALESCE(m.pinned,0) DESC,o.position IS NULL,o.position,t.id")?;
+    let values=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"profile":r.get::<_,i64>(1)?,"profile_name":r.get::<_,String>(2)?,"url":r.get::<_,String>(3)?,"title":r.get::<_,String>(4)?,"group":r.get::<_,String>(5)?,"pinned":r.get::<_,bool>(6)?,"active":r.get::<_,bool>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!(values))
+}
+fn select_workspace(db:&Connection,p:i64,id:i64)->Result<bool>{
+    let n=db.execute("INSERT INTO active_tabs(profile,tab) SELECT profile,id FROM tabs WHERE profile=? AND id=? ON CONFLICT(profile) DO UPDATE SET tab=excluded.tab",params![p,id])?;
+    if n==0{return Ok(false)}
+    db.execute("INSERT INTO workspace_selection(singleton,tab) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET tab=excluded.tab",[id])?;
+    Ok(true)
+}
+fn downloads(db:&Connection,p:i64)->Result<Value>{
+    let mut stmt=db.prepare("SELECT d.id,d.name,d.path,d.status,d.received,d.total,r.id IS NOT NULL FROM downloads d LEFT JOIN download_resume r ON d.id=r.id WHERE d.profile=? ORDER BY d.id DESC LIMIT 500")?;
+    let values=stmt.query_map([p],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"received":r.get::<_,i64>(4)?,"total":r.get::<_,i64>(5)?,"can_resume":r.get::<_,bool>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!(values))
+}
+fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
+    let op = str_arg(v,"op")?;
+    match op {
+        "search_engines" => Ok(json!(SEARCH_ENGINES.iter().map(|(id,name,_,_)|json!({"id":id,"name":name})).collect::<Vec<_>>())),
+        "resolve" => {
+            let input=str_arg(v,"input")?;
+            if let Some(p)=v["profile"].as_i64() {
+                let mut result=resolve(input,&preference(db,p,"search")?,&preference(db,p,"custom_search")?);
+                if preference(db,p,"https_only")?=="true" && result.starts_with("http://"){result=result.replacen("http://","https://",1);}
+                Ok(json!(result))
+            } else {Ok(json!(address(input)))}
+        },
+        "block_hosts" => Ok(serde_json::from_str(include_str!("../../android/app/src/main/assets/blocker/hosts.json"))?),
+        "export_workspace" => workspace_backup::export(db,v),
+        "preview_workspace" => workspace_backup::preview(v),
+        "restore_workspace" => workspace_backup::restore(db,v),
+        "all_tabs" => all_tabs(db),
+        "reorder_tabs" => {
+            // The complete ID permutation is validated in the same SQLite
+            // transaction as the order write. Ownership and URLs never change.
+            let order=v["ids"].as_array().ok_or("Missing tab order")?;
+            let tx=db.unchecked_transaction()?;
+            let existing:std::collections::HashSet<i64>={
+                let mut query=tx.prepare("SELECT id FROM tabs")?;
+                let result=query.query_map([],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<_>>()?;
+                result
+            };
+            let mut ids=std::collections::HashSet::new();
+            if order.len()!=existing.len(){return Err("Tab list changed; retry reorder".into());}
+            for entry in order {
+                let id=entry.as_i64().ok_or("Invalid tab ID")?;
+                if !existing.contains(&id)||!ids.insert(id){return Err("Invalid or duplicate tab ID".into());}
+            }
+            tx.execute("DELETE FROM tab_order",[])?;
+            {
+                let mut insert=tx.prepare("INSERT INTO tab_order(tab,position) VALUES(?,?)")?;
+                for (position,entry) in order.iter().enumerate(){insert.execute(params![entry.as_i64().unwrap(),position as i64])?;}
+            }
+            tx.commit()?;Ok(json!(true))
+        },
+        "workspace_selection" => {
+            let row=db.query_row("SELECT t.profile,t.id FROM workspace_selection w JOIN tabs t ON t.id=w.tab WHERE w.singleton=1",[],|r|Ok(json!({"profile":r.get::<_,i64>(0)?,"id":r.get::<_,i64>(1)?}))).optional()?;
+            Ok(row.unwrap_or(json!({"profile":0,"id":0})))
+        }
+        "profiles" => {
+            let mut s = db.prepare("SELECT id,name FROM profiles ORDER BY id")?;
+            let values = s.query_map([], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!(values))
+        }
+        "create_profile" => {
+            let name = str_arg(v,"name")?.trim();
+            if name.is_empty() || name.chars().count()>64 { return Err("Profile name must be 1–64 characters".into()); }
+            db.execute("INSERT INTO profiles(name) VALUES(?)",[name])?;
+            Ok(json!(db.last_insert_rowid()))
+        }
+        _ => {
+            let p = int_arg(v,"profile")?;
+            match op {
+                "rename_profile" => {
+                    let name=str_arg(v,"name")?.trim();
+                    if name.is_empty()||name.chars().count()>64{return Err("Invalid name".into());}
+                    db.execute("UPDATE profiles SET name=? WHERE id=?",params![name,p])?;Ok(json!(true))
+                }
+                "delete_profile" => {
+                    if db.query_row("SELECT MIN(id) FROM profiles",[],|r|r.get::<_,i64>(0))?==p{return Err("Keep the default profile".into());}
+                    db.execute("DELETE FROM profiles WHERE id=?",[p])?;Ok(json!(true))
+                }
+                "settings" => {
+                    let mut result=serde_json::Map::new();
+                    for key in ["search","custom_search","theme","tracking","ad_block","advanced_block","javascript","tab_limit","https_only","homepage","toolbar","passwords"] {
+                        result.insert(key.into(),json!(preference(db,p,key)?));
+                    } Ok(Value::Object(result))
+                }
+                "set_setting" => {
+                    let key=str_arg(v,"key")?;let value=str_arg(v,"value")?;
+                    if !valid_setting(key,value){return Err("Invalid setting value".into());}
+                    db.execute("INSERT INTO preferences(profile,key,value) VALUES(?,?,?) ON CONFLICT(profile,key) DO UPDATE SET value=excluded.value",params![p,key,value])?;
+                    Ok(json!(true))
+                }
+                "tabs" => tabs(db,p),
+                "tab_meta" => {
+                    let id=int_arg(v,"id")?;let group=str_arg(v,"group")?;
+                    if group.chars().count()>48{return Err("Group name too long".into());}
+                    let n=db.execute("INSERT INTO tab_meta(tab,group_name,pinned) SELECT id,?,? FROM tabs WHERE profile=? AND id=? ON CONFLICT(tab) DO UPDATE SET group_name=excluded.group_name,pinned=excluded.pinned",params![group,v["pinned"].as_bool().unwrap_or(false),p,id])?;Ok(json!(n!=0))
+                }
+                "filter_source" => filters::source(db,p),
+                "filter_bundle" => filters::bundle(db,p),
+                "filter_subscriptions" => filters::subscriptions(db,p),
+                "filter_subscription_set" => filters::subscription_set(db,p,str_arg(v,"url")?,str_arg(v,"body")?),
+                "filter_subscription_remove" => {db.execute("DELETE FROM filter_subscriptions WHERE profile=? AND url=?",params![p,str_arg(v,"url")?])?;Ok(json!(true))}
+                "filter_get" => filters::get(db,p),
+                "filter_set" => filters::set(db,p,str_arg(v,"rules")?),
+                "downloads" => downloads(db,p),
+                "download_add" => {
+                    db.execute("INSERT INTO downloads(profile,name,path,status,total) VALUES(?,?,?,'In progress',?)",params![p,str_arg(v,"name")?,str_arg(v,"path")?,v["total"].as_i64().unwrap_or(0).max(0)])?;
+                    Ok(json!(db.last_insert_rowid()))
+                }
+                "download_update" => {
+                    db.execute("UPDATE downloads SET status=?,received=?,total=? WHERE profile=? AND id=?",params![str_arg(v,"status")?,int_arg(v,"received")?.max(0),int_arg(v,"total")?.max(0),p,int_arg(v,"id")?])?;Ok(json!(true))
+                }
+                "download_resume_set" => {
+                    db.execute("INSERT INTO download_resume(id,url,etag,partial) SELECT id,?,?,? FROM downloads WHERE profile=? AND id=? ON CONFLICT(id) DO UPDATE SET url=excluded.url,etag=excluded.etag,partial=excluded.partial",params![str_arg(v,"url")?,str_arg(v,"etag")?,str_arg(v,"partial")?,p,int_arg(v,"id")?])?;Ok(json!(true))
+                }
+                "download_resume_get" => {
+                    let v=db.query_row("SELECT r.url,r.etag,r.partial,d.path,d.total FROM download_resume r JOIN downloads d ON d.id=r.id WHERE d.profile=? AND d.id=?",params![p,int_arg(v,"id")?],|r|Ok(json!({"url":r.get::<_,String>(0)?,"etag":r.get::<_,String>(1)?,"partial":r.get::<_,String>(2)?,"path":r.get::<_,String>(3)?,"total":r.get::<_,i64>(4)?}))).optional()?;Ok(json!(v))
+                }
+                "download_resume_clear" => {db.execute("DELETE FROM download_resume WHERE id IN (SELECT id FROM downloads WHERE profile=? AND id=?)",params![p,int_arg(v,"id")?])?;Ok(json!(true))}
+                "download_remove" => { db.execute("DELETE FROM downloads WHERE profile=? AND id=?",params![p,int_arg(v,"id")?])?;Ok(json!(true)) }
+                "downloads_recover" => { db.execute("UPDATE downloads SET status='Interrupted' WHERE profile=? AND status='In progress'",[p])?;Ok(json!(true)) }
+                "export_backup" => backup::export(db,p,str_arg(v,"password")?),
+                "import_backup" => backup::import(db,p,str_arg(v,"backup")?,str_arg(v,"password")?),
+
+                "new_tab" => {
+                    let url=v["url"].as_str().unwrap_or("about:blank");
+                    if url.is_empty()||url.len()>65536{return Err("Invalid tab URL".into())}
+                    let tx=db.unchecked_transaction()?;
+                    tx.execute("INSERT INTO tabs(profile,url) VALUES(?,?)",params![p,url])?;
+                    let id=tx.last_insert_rowid();
+                    if v["activate"].as_bool()==Some(true){select_workspace(&tx,p,id)?;}
+                    tx.commit()?;Ok(json!(id))
+                }
+                "active_tab" => {
+                    let id:Option<i64>=db.query_row("SELECT tab FROM active_tabs WHERE profile=?",[p],|r|r.get(0)).optional()?;
+                    Ok(json!(id.unwrap_or(0)))
+                }
+                "select_tab" => {
+                    let tx=db.unchecked_transaction()?;
+                    let selected=select_workspace(&tx,p,int_arg(v,"id")?)?;
+                    tx.commit()?;Ok(json!(selected))
+                }
+                "clear_tabs" => {db.execute("DELETE FROM tabs WHERE profile=?",[p])?;Ok(json!(true))}
+                "close_tab" => { db.execute("DELETE FROM tabs WHERE profile=? AND id=?",params![p,int_arg(v,"id")?])?; Ok(json!(true)) }
+                "tab_url_intent" => {
+                    let url=str_arg(v,"url")?;
+                    if url.is_empty()||url.len()>65536{return Err("Invalid tab URL".into())}
+                    let n=db.execute("UPDATE tabs SET url=?,title='' WHERE profile=? AND id=?",params![url,p,int_arg(v,"id")?])?;
+                    Ok(json!(n!=0))
+                }
+                "update_tab" => {
+                    let id = int_arg(v,"id")?;
+                    let url = str_arg(v,"url")?;
+                    let title = str_arg(v,"title")?;
+                    let changed = db.execute("UPDATE tabs SET url=?,title=? WHERE profile=? AND id=?",params![url,title,p,id])?;
+                    if changed != 0 && v["visit"].as_bool()==Some(true) && (url.starts_with("https://") || url.starts_with("http://")) {
+                        db.execute("INSERT INTO history(profile,url,title) VALUES(?,?,?)",params![p,url,title])?;
+                    } else if changed != 0 && !title.is_empty() {
+                        db.execute("UPDATE history SET title=? WHERE id=(SELECT id FROM history WHERE profile=? AND url=? ORDER BY id DESC LIMIT 1)",params![title,p,url])?;
+                    }
+                    Ok(json!(changed != 0))
+                }
+                "history" => rows(db,"SELECT id,url,title FROM history WHERE profile=? ORDER BY id DESC LIMIT 500",p),
+                "shortcuts" => rows(db,"SELECT id,url,title FROM shortcuts WHERE profile=? ORDER BY id",p),
+                "shortcut_add" => {
+                    let title=str_arg(v,"title")?.trim();let url=str_arg(v,"url")?.trim();
+                    if title.is_empty()||title.chars().count()>64||!web_url(url){return Err("Enter a name (1–64 characters) and HTTP(S) URL".into())}
+                    let tx=db.unchecked_transaction()?;
+                    let count:i64=tx.query_row("SELECT count(*) FROM shortcuts WHERE profile=? AND url<>?",params![p,url],|r|r.get(0))?;
+                    if count>=24{return Err("Maximum 24 shortcuts per profile".into())}
+                    tx.execute("INSERT INTO shortcuts(profile,url,title) VALUES(?,?,?) ON CONFLICT(profile,url) DO UPDATE SET title=excluded.title",params![p,url,title])?;tx.commit()?;Ok(json!(true))
+                }
+                "shortcut_remove" => {db.execute("DELETE FROM shortcuts WHERE profile=? AND id=?",params![p,int_arg(v,"id")?])?;Ok(json!(true))}
+                "bookmarks" => rows(db,"SELECT id,url,title FROM bookmarks WHERE profile=? ORDER BY id DESC",p),
+                "bookmark" => { db.execute("INSERT INTO bookmarks(profile,url,title) VALUES(?,?,?) ON CONFLICT(profile,url) DO UPDATE SET title=excluded.title",params![p,str_arg(v,"url")?,str_arg(v,"title")?])?; Ok(json!(true)) }
+                "remove_bookmark" => { db.execute("DELETE FROM bookmarks WHERE profile=? AND id=?",params![p,int_arg(v,"id")?])?; Ok(json!(true)) }
+                "clear_history" => { db.execute("DELETE FROM history WHERE profile=?",[p])?; Ok(json!(true)) }
+                _ => Err(format!("Unknown operation: {op}").into())
+            }
+        }
+    }
+}
+fn call(path: &str, request: &str) -> String {
+    let result = catch_unwind(|| -> Result<Value> {
+        let v: Value = serde_json::from_str(request)?;
+        if v["op"].as_str().is_some_and(|op|op.starts_with("engine_")) {advanced::dispatch(&v)} else {dispatch(&open(path)?, &v)}
+    });
+    match result {
+        Ok(Ok(v)) => json!({"ok":true,"value":v}).to_string(),
+        Ok(Err(e)) => json!({"ok":false,"error":e.to_string()}).to_string(),
+        Err(_) => json!({"ok":false,"error":"Internal error"}).to_string()
+    }
+}
+/// Both arguments must point to valid NUL-terminated UTF-8 strings. Free result with browser_free.
+#[no_mangle]
+pub unsafe extern "C" fn browser_call(path: *const c_char, req: *const c_char) -> *mut c_char {
+    if path.is_null() || req.is_null() { return std::ptr::null_mut(); }
+    let out = match (CStr::from_ptr(path).to_str(), CStr::from_ptr(req).to_str()) {
+        (Ok(p),Ok(r)) => call(p,r), _ => json!({"ok":false,"error":"Invalid UTF-8"}).to_string()
+    };
+    CString::new(out).unwrap().into_raw()
+}
+#[no_mangle]
+pub unsafe extern "C" fn browser_free(ptr: *mut c_char) {
+    if !ptr.is_null() { drop(CString::from_raw(ptr)); }
+}
+#[cfg(target_os="android")]
+mod android {
+    use super::call;
+    use jni::{JNIEnv, objects::{JObject,JString},sys::jstring};
+    #[no_mangle]
+    pub extern "system" fn Java_com_mooncell_NativeCore_invoke(mut env: JNIEnv, _: JObject, path: JString, req: JString) -> jstring {
+        let p: String = match env.get_string(&path) { Ok(s)=>s.into(),Err(_)=>return std::ptr::null_mut() };
+        let r: String = match env.get_string(&req) { Ok(s)=>s.into(),Err(_)=>return std::ptr::null_mut() };
+        env.new_string(call(&p,&r)).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn urls() {
+        assert_eq!(address("example.com"),"https://example.com/");
+        assert!(address("hello world").contains("q=hello+world"));
+        assert!(address("javascript:alert(1)").starts_with("https://duckduckgo.com/"));
+    }
+    #[test] fn every_search_engine_encodes_queries_and_validates(){
+        for (id,_,base,key) in SEARCH_ENGINES.iter().copied().filter(|e|e.0!="custom") {
+            assert!(valid_setting("search",id));
+            let u=url::Url::parse(&resolve("a b & c",id,"")).unwrap();
+            assert_eq!(u.host_str(),url::Url::parse(base).unwrap().host_str());
+            assert!(u.query_pairs().any(|(k,v)|k==key&&v=="a b & c"));
+        }
+        assert!(!valid_setting("search","unknown"));
+        assert_eq!(resolve("https://example.com","yahoo",""),"https://example.com/");
+    }
+    #[test] fn start_page_shortcuts_are_profile_local(){
+        let db=open(":memory:").unwrap();
+        let other=dispatch(&db,&json!({"op":"create_profile","name":"Work"})).unwrap();
+        assert_eq!(dispatch(&db,&json!({"op":"shortcut_add","profile":1,"url":"https://example.org","title":"Example"})).unwrap(),true);
+        assert!(dispatch(&db,&json!({"op":"shortcut_add","profile":1,"url":"javascript:alert(1)","title":"Bad"})).is_err());
+        let list=dispatch(&db,&json!({"op":"shortcuts","profile":1})).unwrap();
+        let id=&list[0]["id"];
+        assert_eq!(list[0]["title"],"Example");
+        assert_eq!(dispatch(&db,&json!({"op":"shortcuts","profile":other})).unwrap(),json!([]));
+        dispatch(&db,&json!({"op":"shortcut_remove","profile":other,"id":id})).unwrap();
+        assert_eq!(dispatch(&db,&json!({"op":"shortcuts","profile":1})).unwrap().as_array().unwrap().len(),1);
+        dispatch(&db,&json!({"op":"shortcut_add","profile":1,"url":"https://example.org","title":"Updated"})).unwrap();
+        assert_eq!(dispatch(&db,&json!({"op":"shortcuts","profile":1})).unwrap()[0]["title"],"Updated");
+        dispatch(&db,&json!({"op":"shortcut_remove","profile":1,"id":id})).unwrap();
+        assert_eq!(dispatch(&db,&json!({"op":"shortcuts","profile":1})).unwrap(),json!([]));
+    }
+    #[test] fn global_workspace_survives_reopen(){
+        let path=std::env::temp_dir().join(format!("browser-workspace-{}-{}.sqlite",std::process::id(),rand::random::<u64>()));
+        let work;
+        let first;
+        let second;
+        {
+            let db=open(path.to_str().unwrap()).unwrap();
+            work=dispatch(&db,&json!({"op":"create_profile","name":"Work"})).unwrap().as_i64().unwrap();
+            first=dispatch(&db,&json!({"op":"new_tab","profile":1,"url":"https://example.org/","activate":true})).unwrap();
+            second=dispatch(&db,&json!({"op":"new_tab","profile":work,"url":"https://example.com/","activate":true})).unwrap();
+            assert_eq!(dispatch(&db,&json!({"op":"select_tab","profile":1,"id":second})).unwrap(),false);
+        }
+        {
+            let db=open(path.to_str().unwrap()).unwrap();
+            let all=dispatch(&db,&json!({"op":"all_tabs"})).unwrap();
+            assert_eq!(all.as_array().unwrap().len(),2);
+            assert_eq!(all[1]["profile_name"],"Work");
+            assert_eq!(dispatch(&db,&json!({"op":"workspace_selection"})).unwrap(),json!({"profile":work,"id":second}));
+            dispatch(&db,&json!({"op":"select_tab","profile":1,"id":first})).unwrap();
+            dispatch(&db,&json!({"op":"close_tab","profile":work,"id":second})).unwrap();
+            assert_eq!(dispatch(&db,&json!({"op":"all_tabs"})).unwrap().as_array().unwrap().len(),1);
+        }
+        let _=std::fs::remove_file(path);
+    }
+    #[test] fn tab_order_persists_and_preserves_ownership(){
+        let path=std::env::temp_dir().join(format!("mooncell-order-{}-{}.sqlite",std::process::id(),rand::random::<u64>()));
+        let (a,b,c,p);
+        {
+            let db=open(path.to_str().unwrap()).unwrap();
+            p=dispatch(&db,&json!({"op":"create_profile","name":"Reorder"})).unwrap();
+            a=dispatch(&db,&json!({"op":"new_tab","profile":1})).unwrap();
+            b=dispatch(&db,&json!({"op":"new_tab","profile":p})).unwrap();
+            c=dispatch(&db,&json!({"op":"new_tab","profile":1,"activate":true})).unwrap();
+            assert_eq!(dispatch(&db,&json!({"op":"reorder_tabs","ids":[c,b,a]})).unwrap(),true);
+            assert!(dispatch(&db,&json!({"op":"reorder_tabs","ids":[c,c,a]})).is_err());
+            assert!(dispatch(&db,&json!({"op":"reorder_tabs","ids":[b,a]})).is_err());
+        }
+        {
+            let db=open(path.to_str().unwrap()).unwrap();
+            let all=dispatch(&db,&json!({"op":"all_tabs"})).unwrap();
+            assert_eq!(all[0]["id"],c);assert_eq!(all[1]["id"],b);assert_eq!(all[1]["profile"],p);assert_eq!(all[2]["id"],a);
+            let own=dispatch(&db,&json!({"op":"tabs","profile":1})).unwrap();
+            assert_eq!(own[0]["id"],c);assert_eq!(own[1]["id"],a);
+            assert_eq!(dispatch(&db,&json!({"op":"workspace_selection"})).unwrap()["id"],c);
+            let d=dispatch(&db,&json!({"op":"new_tab","profile":1})).unwrap();
+            assert_eq!(dispatch(&db,&json!({"op":"all_tabs"})).unwrap()[3]["id"],d);
+            dispatch(&db,&json!({"op":"tab_meta","profile":1,"id":a,"group":"","pinned":true})).unwrap();
+            assert_eq!(dispatch(&db,&json!({"op":"all_tabs"})).unwrap()[0]["id"],a);
+            dispatch(&db,&json!({"op":"close_tab","profile":p,"id":b})).unwrap();
+            assert_eq!(dispatch(&db,&json!({"op":"all_tabs"})).unwrap().as_array().unwrap().len(),3);
+        }
+        let _=std::fs::remove_file(path);
+    }
+    #[test] fn profile_isolation() {
+        let db=open(":memory:").unwrap();
+        let p=dispatch(&db,&json!({"op":"create_profile","name":"Work"})).unwrap();
+        let t=dispatch(&db,&json!({"op":"new_tab","profile":1})).unwrap();
+        assert_eq!(dispatch(&db,&json!({"op":"tabs","profile":p})).unwrap(),json!([]));
+        assert_eq!(dispatch(&db,&json!({"op":"update_tab","profile":p,"id":t,"url":"https://example.com","title":"x","visit":true})).unwrap(),json!(false));
+        assert_eq!(dispatch(&db,&json!({"op":"history","profile":p})).unwrap(),json!([]));
+        dispatch(&db,&json!({"op":"bookmark","profile":1,"url":"https://example.com","title":"Example"})).unwrap();
+        assert_eq!(dispatch(&db,&json!({"op":"bookmarks","profile":p})).unwrap(),json!([]));
+        assert_eq!(dispatch(&db,&json!({"op":"bookmarks","profile":1})).unwrap().as_array().unwrap().len(),1);
+    }
+}

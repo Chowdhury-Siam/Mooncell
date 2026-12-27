@@ -9,7 +9,6 @@ using Windows.Storage.Pickers;
 using Windows.System;
 using System.Text.Json;
 using Windows.UI;
-using Windows.UI.ViewManagement;
 namespace NativeBrowser;
 
 internal sealed class BrowserWindow : Window
@@ -25,8 +24,9 @@ internal sealed class BrowserWindow : Window
     }
     private readonly Grid root=new();
     private readonly MaterialPalette palette=new();
-    private readonly UISettings uiSettings=new();
-    private readonly AccessibilitySettings accessibilitySettings=new();
+    private readonly SystemAppearance appearance=new();
+    private AppearanceSnapshot? lastAppearance;
+    private ElementTheme? lastAppearanceTheme;
     private Button? goButton;
     private readonly Border pageFrame=new(){CornerRadius=new CornerRadius(20),Margin=new Thickness(8,0,8,0),BorderThickness=new Thickness(1)};
     private readonly Grid webHost=new();
@@ -183,8 +183,12 @@ internal sealed class BrowserWindow : Window
     }
     private static SolidColorBrush Brush(byte r,byte g,byte b)=>new(Color.FromArgb(255,r,g,b));
 
-    private void RefreshPalette(){
-        palette.Update(root.ActualTheme);
+    private void RefreshPalette(bool onlyIfChanged=false){
+        var snapshot=appearance.Read();
+        var theme=root.ActualTheme;
+        if(onlyIfChanged&&lastAppearance==snapshot&&lastAppearanceTheme==theme)return;
+        lastAppearance=snapshot;lastAppearanceTheme=theme;
+        palette.Update(theme,snapshot);
         root.Background=palette.HighContrast?null:palette.Surface;
         pageFrame.BorderBrush=palette.HighContrast?null:palette.Outline;sideFrame.BorderBrush=palette.HighContrast?null:palette.Outline;sideFrame.Background=palette.HighContrast?null:palette.Container;
         status.Foreground=palette.HighContrast?null:palette.OnSurface;
@@ -197,8 +201,7 @@ internal sealed class BrowserWindow : Window
         profileButton.Background=palette.HighContrast?null:palette.SecondaryContainer;profileButton.Foreground=palette.HighContrast?null:palette.OnSecondaryContainer;
         RefreshTabs();
     }
-    private void ColorChanged(UISettings sender,object args){DispatcherQueue.TryEnqueue(()=>{if(!closed)RefreshPalette();});}
-    private void ContrastChanged(AccessibilitySettings sender,object args){DispatcherQueue.TryEnqueue(()=>{if(!closed)RefreshPalette();});}
+    private void AppearanceChanged(){DispatcherQueue.TryEnqueue(()=>{if(!closed)RefreshPalette(true);});}
 
     internal BrowserWindow(string? url=null,string? report=null,bool startupOnly=false) {
         startupUrl=url;smokeReport=report;
@@ -246,7 +249,9 @@ internal sealed class BrowserWindow : Window
         var footer=new StackPanel();footer.Children.Add(progress);footer.Children.Add(status);Grid.SetRow(footer,3);root.Children.Add(footer);
         Content=root;
         root.ActualThemeChanged+=(_,_)=>RefreshPalette();
-        uiSettings.ColorValuesChanged+=ColorChanged;accessibilitySettings.HighContrastChanged+=ContrastChanged;
+        appearance.Subscribe(AppearanceChanged);
+        // Refresh on focus even when a system event provider is unavailable.
+        Activated+=(_,e)=>{if(!closed&&e.WindowActivationState!=WindowActivationState.Deactivated)RefreshPalette(true);};
         root.Loaded+=(_,_)=>RefreshPalette();
         void Shortcut(VirtualKey key,Func<Task> action,VirtualKeyModifiers modifiers=VirtualKeyModifiers.Control){
             var shortcut=new KeyboardAccelerator{Key=key,Modifiers=modifiers};
@@ -268,7 +273,7 @@ internal sealed class BrowserWindow : Window
             else await Run(async()=>{try{await Start();}catch(Exception error){StartupDiagnostics.Failure("Initialize browser",error);throw;}});
         };
         maintenanceTimer.Tick+=async(_,_)=>{try{await UpdateSubscriptions();}catch{}};maintenanceTimer.Start();
-        Closed+=(_,_)=>{closed=true;lastAnimatedTab=null;maintenanceTimer.Stop();uiSettings.ColorValuesChanged-=ColorChanged;accessibilitySettings.HighContrastChanged-=ContrastChanged;CloseExtensionSide();foreach(var download in liveDownloads.Values.ToList())try{download.Cancel();}catch{} foreach(var tab in tabs.Concat(parkedProfiles.Values.SelectMany(x=>x)).ToList())Dispose(tab);parkedProfiles.Clear();};
+        Closed+=(_,_)=>{closed=true;lastAnimatedTab=null;maintenanceTimer.Stop();appearance.Dispose();CloseExtensionSide();foreach(var download in liveDownloads.Values.ToList())try{download.Cancel();}catch{} foreach(var tab in tabs.Concat(parkedProfiles.Values.SelectMany(x=>x)).ToList())Dispose(tab);parkedProfiles.Clear();};
     }
     private static FontIcon Glyph(string icon,double size=18)=>new(){FontFamily=new FontFamily("Segoe MDL2 Assets"),FontSize=size,Glyph=icon switch{
         "back"=>"\uE72B","forward"=>"\uE72A","home"=>"\uE80F","reload"=>"\uE72C","menu"=>"\uE712","add"=>"\uE710","close"=>"\uE711","search"=>"\uE721","settings"=>"\uE713","extension"=>"\uEA86","bookmarks"=>"\uE734","history"=>"\uE81C","downloads"=>"\uE896","profile"=>"\uE77B","privacy"=>"\uE72E","sync"=>"\uE895","edit"=>"\uE70F","delete"=>"\uE74D","info"=>"\uE946","tabs"=>"\uE8A9","arrow"=>"\uE76C",_=>"\uE8A5"}};
@@ -731,7 +736,7 @@ internal sealed class BrowserWindow : Window
         if(url!="about:blank"){webHost.Visibility=Visibility.Visible;startPage.Visibility=Visibility.Collapsed;}
         active.View.CoreWebView2.Navigate(url);return Task.CompletedTask;
     }
-    private bool MotionEnabled=>uiSettings.AnimationsEnabled&&!palette.HighContrast;
+    private bool MotionEnabled=>lastAppearance?.AnimationsEnabled==true&&!palette.HighContrast;
     private void Enter(FrameworkElement element){
         if(MotionEnabled)element.Transitions=new TransitionCollection{new EntranceThemeTransition{FromVerticalOffset=8,FromHorizontalOffset=0,IsStaggeringEnabled=false}};
     }
@@ -984,7 +989,7 @@ internal sealed class BrowserWindow : Window
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.10","Mooncell",()=>{},false));
+                DialogRow("info","Version 0.8.11","Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
             if(selected=="profiles"){await Profiles();return;}

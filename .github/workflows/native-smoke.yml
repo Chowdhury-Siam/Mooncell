@@ -13,8 +13,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager "platforms;android-37.2" "build-tools;36.0.0" "ndk;28.2.13676358"
+      - name: Install required Android SDK packages
+        run: bash scripts/setup-android-sdk.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-linux-android
@@ -57,6 +57,7 @@ jobs:
         run: |
           cargo build --manifest-path core/Cargo.toml --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force windows/NativeBrowser/native | Out-Null
           Copy-Item core/target/x86_64-pc-windows-msvc/release/browser_core.dll windows/NativeBrowser/native/
           dotnet publish windows/NativeBrowser/NativeBrowser.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -o artifacts/windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

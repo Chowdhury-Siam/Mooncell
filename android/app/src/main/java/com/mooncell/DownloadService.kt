@@ -1,6 +1,9 @@
 package com.mooncell
 
 import android.app.*
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.content.Intent
 import android.os.Handler
 import android.os.IBinder
@@ -18,7 +21,12 @@ class DownloadService: Service() {
     private val tick=object:Runnable {
         override fun run(){
             if(!Downloads.active()){stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();return}
-            getSystemService(NotificationManager::class.java).notify(41,notification())
+            // Android 13+ requires a runtime grant for notification updates.
+            // The foreground download itself does not depend on that grant.
+            if(Build.VERSION.SDK_INT<33||checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED){
+                try{getSystemService(NotificationManager::class.java).notify(41,notification())}
+                catch(_:SecurityException){/* Permission may have been revoked between check and notify. */}
+            }
             handler.postDelayed(this,1500)
         }
     }

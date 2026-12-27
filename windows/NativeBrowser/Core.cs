@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace NativeBrowser;
 internal static class Core
 {
-    internal static readonly string Data = Environment.GetCommandLineArgs().Skip(1).FirstOrDefault()=="--smoke-report"
+    internal static readonly string Data = StartupDiagnostics.IsTestLaunch
         ? Path.Combine(Path.GetTempPath(),"NativeBrowserSmoke-"+Guid.NewGuid())
         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NativeBrowser");
     [DllImport("browser_core", CallingConvention=CallingConvention.Cdecl)]

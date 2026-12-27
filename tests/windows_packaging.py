@@ -43,3 +43,19 @@ assert "appearance.Subscribe(WinRT.Interop.WindowNative.GetWindowHandle(this),Ap
 assert 'StartupDiagnostics.Mark("Create first WebView2 controller")' in browser
 assert "windows-crash-events.txt" in workflow and "windows-startup.json.stage.json" in workflow
 print("PASS: desktop appearance and crash-reporting contract")
+
+# The unpackaged build must publish the generated application resource index,
+# not merely the Windows App SDK framework resource indexes.
+assert project.findtext(".//AppxGenerateProjectPriFile") == "true"
+assert project.findtext(".//AppxPackage") == "false"
+target = project.find(".//Target[@Name='PublishMooncellXamlResources']")
+assert target is not None and target.attrib["AfterTargets"] == "Publish"
+assert target.find("Error") is not None
+copies = target.findall("Copy")
+assert any(c.attrib.get("SourceFiles") == "$(MooncellAppPri)" and c.attrib.get("DestinationFiles") == "$(PublishDir)$(AssemblyName).pri" for c in copies)
+assert any(c.attrib.get("DestinationFiles") == "$(PublishDir)resources.pri" for c in copies)
+assert "'Mooncell.pri','resources.pri'" in workflow
+assert "Get-FileHash -LiteralPath" in workflow
+assert "Installer omitted $relative" in workflow
+assert workflow.index("Verified $($publishedFiles.Count) installed payload files") < workflow.index("Start-Process $exe -WorkingDirectory")
+print("PASS: generated app PRI publishing and installed resource integrity contracts")

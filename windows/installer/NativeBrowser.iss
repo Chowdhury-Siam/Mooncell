@@ -1,5 +1,5 @@
 #define AppName "Mooncell"
-#define AppVersion "0.8.0"
+#define AppVersion "0.8.8"
 #ifndef PublishDir
   #define PublishDir "..\..\artifacts\windows"
 #endif
@@ -14,7 +14,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\artifacts\installer
-OutputBaseFilename=Mooncell-0.8.0-Windows-x64-Setup
+OutputBaseFilename=Mooncell-{#AppVersion}-Windows-x64-Setup
 Compression=lzma2
 SolidCompression=yes
 UninstallDisplayIcon={app}\Mooncell.exe

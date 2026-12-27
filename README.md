@@ -1,4 +1,4 @@
-# Mooncell v0.8.7
+# Mooncell v0.8.8
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,13 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.8 — Build compatibility and persistence regression fix
+
+- Use the hosted runner's installed Android SDK manager and install only the required SDK, Build Tools and NDK; no obsolete `tools` package.
+- Correct the persistence test's schema selection after the separation of database connection PRAGMAs and versioned DDL.
+- Adapt WebView2 cosmetic script callbacks to WinRT asynchronous operations, and capture thumbnails through a WinRT random-access stream.
+- Keep Windows installer, Android package, app About screens and Rust core version consistent.
 
 ## v0.8.7 — Portable workspace & native polish
 

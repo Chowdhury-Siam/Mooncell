@@ -1,4 +1,4 @@
-# Mooncell v0.8.10
+# Mooncell v0.8.11
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,11 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.11 — Windows desktop appearance compatibility
+
+- Guard optional system appearance event subscriptions and teardown independently.
+- Read contrast and animation settings through Win32 fallbacks when Windows Runtime providers are unavailable, and refresh on activation without unnecessary UI rebuilds.
 
 ## v0.8.10 — Windows deployment and startup
 

@@ -1,0 +1,73 @@
+"""Exercise the actual SQL strings in the Rust workspace implementation without native toolchains."""
+import pathlib, re, sqlite3, tempfile, multiprocessing, os
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+source = (ROOT / "core/src/lib.rs").read_text()
+schema = re.search(r'db.execute_batch\("(.+?)"\)\?;', source, re.S).group(1)
+global_query = re.search(r'fn all_tabs.*?db.prepare\("([^"]+)"\)', source, re.S).group(1)
+selection_sql = re.search(r'fn select_workspace.*?db.execute\("([^"]+)"', source, re.S).group(1)
+workspace_sql = re.search(r'fn select_workspace.*?db.execute\("INSERT INTO workspace_selection([^"]+)"',source,re.S).group(1)
+workspace_sql = "INSERT INTO workspace_selection" + workspace_sql
+def select(db, owner, tab):
+    with db:
+        if db.execute(selection_sql, (owner, tab)).rowcount:
+            db.execute(workspace_sql,(tab,))
+            return True
+        return False
+def abrupt(path):
+    db = sqlite3.connect(path)
+    db.executescript(schema)
+    with db:
+        tab = db.execute("INSERT INTO tabs(profile,url) VALUES(?,?)",(2,"https://example.com/new")).lastrowid
+        assert db.execute(selection_sql, (2,tab)).rowcount
+        db.execute(workspace_sql,(tab,))
+    os._exit(0)
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        path=str(pathlib.Path(tmp)/"test.sqlite")
+        db=sqlite3.connect(path)
+        # Simulate old v0.5 schema and records before applying the new schema.
+        db.executescript(re.sub(r'CREATE TABLE IF NOT EXISTS (workspace_selection|shortcuts)[^;]+;', '', schema))
+        with db:
+            db.execute("INSERT INTO profiles(id,name) VALUES(2,'Work')")
+            t=db.execute("INSERT INTO tabs(profile,url,title) VALUES(1,'https://example.org/','Personal page')").lastrowid
+            db.execute("INSERT INTO active_tabs(profile,tab) VALUES(1,?)",(t,))
+        db.executescript(schema)
+        db.executescript("CREATE TABLE sync_state(dummy TEXT); CREATE TABLE sync_pending(dummy TEXT);")
+        migration = re.search(r'db.execute_batch\("(BEGIN IMMEDIATE; DROP TABLE IF EXISTS sync_pending;[^"]+)"\)',source).group(1)
+        db.executescript(migration)
+        assert db.execute("PRAGMA user_version").fetchone()==(1,)
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('sync_state','sync_pending')").fetchall()
+        assert db.execute("SELECT url FROM tabs WHERE id=?",(t,)).fetchone()==("https://example.org/",)
+        assert db.execute("SELECT name FROM profiles WHERE id=2").fetchone()==("Work",)
+        # Actual Rust shortcut SQL: scoped additions, rename-by-URL, and scoped deletes.
+        upsert=re.search(r'tx.execute\("(INSERT INTO shortcuts[^"]+)"',source).group(1)
+        remove=re.search(r'db.execute\("(DELETE FROM shortcuts[^"]+)"',source).group(1)
+        with db:
+            db.execute(upsert,(1,"https://example.org","Example"))
+            db.execute(upsert,(2,"https://example.org","Work site"))
+            db.execute(upsert,(1,"https://example.org","Example updated"))
+        assert db.execute("SELECT title FROM shortcuts WHERE profile=1").fetchall()==[("Example updated",)]
+        assert db.execute("SELECT title FROM shortcuts WHERE profile=2").fetchall()==[("Work site",)]
+        shortcut=db.execute("SELECT id FROM shortcuts WHERE profile=1").fetchone()[0]
+        with db: db.execute(remove,(2,shortcut))
+        assert db.execute("SELECT count(*) FROM shortcuts WHERE profile=1").fetchone()==(1,)
+        assert select(db,1,t)
+        assert not select(db,2,t)
+        db.close()
+        process=multiprocessing.Process(target=abrupt,args=(path,))
+        process.start();process.join(10)
+        assert process.exitcode==0, process.exitcode
+        db=sqlite3.connect(path)
+        db.executescript(schema)
+        rows=db.execute(global_query).fetchall()
+        assert len(rows)==2 and rows[0][2]=="Personal" and rows[1][2]=="Work"
+        assert rows[1][3]=="https://example.com/new" and rows[1][-1]==1
+        with db:
+            db.execute("DELETE FROM profiles WHERE id=2")
+        assert len(db.execute(global_query).fetchall())==1
+        assert db.execute("SELECT count(*) FROM shortcuts WHERE profile=2").fetchone()==(0,)
+        assert not db.execute("SELECT * FROM workspace_selection").fetchall()
+        assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+        db.close()
+    print("PASS: additive migration, profile ownership, atomic creation/selection, abrupt process exit, cascade deletion, scoped shortcut migration")
+if __name__=="__main__": main()

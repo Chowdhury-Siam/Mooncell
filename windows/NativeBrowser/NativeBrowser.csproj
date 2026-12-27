@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>0.8.12</Version>
+    <Version>0.8.13</Version>
     <AssemblyName>Mooncell</AssemblyName>
     <RootNamespace>NativeBrowser</RootNamespace>
     <Product>Mooncell</Product>
@@ -22,7 +22,12 @@
     <Platforms>x64</Platforms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The installer is Inno Setup, not MSIX. Generate the app resource index
+         on the unpackaged path and explicitly carry it through Publish below. -->
     <EnableMsixTooling>false</EnableMsixTooling>
+    <AppxPackage>false</AppxPackage>
+    <AppxGenerateProjectPriFile>true</AppxGenerateProjectPriFile>
+    <DefaultLanguage>en-US</DefaultLanguage>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
@@ -31,4 +36,24 @@
     <Content Include="Assets\Mooncell.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="native\browser_core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" TargetPath="browser_core.dll" />
   </ItemGroup>
+  <!-- WindowsAppSDK issue #6720: unpackaged PRI generation is not always wired
+       into dotnet publish. Use the actual generated app index, not the framework PRI. -->
+  <Target Name="PublishMooncellXamlResources" AfterTargets="Publish" Condition="'$(WindowsPackageType)' == 'None'">
+    <PropertyGroup>
+      <MooncellAppPri Condition="'$(ProjectPriFullPath)' != '' and Exists('$(ProjectPriFullPath)')">$(ProjectPriFullPath)</MooncellAppPri>
+      <MooncellAppPri Condition="'$(MooncellAppPri)' == '' and Exists('$(TargetDir)$(AssemblyName).pri')">$(TargetDir)$(AssemblyName).pri</MooncellAppPri>
+      <MooncellAppPri Condition="'$(MooncellAppPri)' == '' and Exists('$(TargetDir)$(MSBuildProjectName).pri')">$(TargetDir)$(MSBuildProjectName).pri</MooncellAppPri>
+      <MooncellAppPri Condition="'$(MooncellAppPri)' == '' and Exists('$(TargetDir)resources.pri')">$(TargetDir)resources.pri</MooncellAppPri>
+    </PropertyGroup>
+    <Error Condition="'$(MooncellAppPri)' == ''" Text="Mooncell app PRI was not generated. ProjectPriFullPath=$(ProjectPriFullPath); TargetDir=$(TargetDir)." />
+    <Message Importance="high" Text="Publishing Mooncell XAML resource index: $(MooncellAppPri)" />
+    <Copy SourceFiles="$(MooncellAppPri)" DestinationFiles="$(PublishDir)$(AssemblyName).pri" SkipUnchangedFiles="true" />
+    <!-- Older resource consumers also look for resources.pri. Do not overwrite
+         an index already supplied by the SDK. -->
+    <Copy SourceFiles="$(MooncellAppPri)" DestinationFiles="$(PublishDir)resources.pri" SkipUnchangedFiles="true" Condition="!Exists('$(PublishDir)resources.pri')" />
+    <ItemGroup>
+      <MooncellBuiltXbf Include="$(TargetDir)**/*.xbf" Exclude="$(PublishDir)**/*.xbf" />
+    </ItemGroup>
+    <Copy SourceFiles="@(MooncellBuiltXbf)" DestinationFiles="@(MooncellBuiltXbf->'$(PublishDir)%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" Condition="'@(MooncellBuiltXbf)' != ''" />
+  </Target>
 </Project>

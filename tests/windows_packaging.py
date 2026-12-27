@@ -34,3 +34,12 @@ assert "Get-AuthenticodeSignature" in workflow
 assert workflow.index("Verify installed Mooncell starts") < workflow.index("name: Mooncell-Windows-installer")
 assert "--startup-report" in workflow
 print("PASS: Windows packaging, icon, version, installer/runtime and startup test contracts")
+
+appearance = (ROOT / "windows/NativeBrowser/SystemAppearance.cs").read_text()
+assert "Windows.UI.ViewManagement" not in appearance
+assert "SetWindowSubclass" in appearance and "SystemParametersInfoW" in appearance
+browser = (ROOT / "windows/NativeBrowser/BrowserWindow.cs").read_text()
+assert "appearance.Subscribe(WinRT.Interop.WindowNative.GetWindowHandle(this),AppearanceChanged)" in browser
+assert 'StartupDiagnostics.Mark("Create first WebView2 controller")' in browser
+assert "windows-crash-events.txt" in workflow and "windows-startup.json.stage.json" in workflow
+print("PASS: desktop appearance and crash-reporting contract")

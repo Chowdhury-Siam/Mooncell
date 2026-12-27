@@ -1,25 +1,21 @@
 using System.Runtime.InteropServices;
 using Windows.UI;
-using Windows.UI.ViewManagement;
 
 namespace NativeBrowser;
 
 internal readonly record struct AppearanceSnapshot(Color Accent, bool HighContrast, bool AnimationsEnabled);
 
-/// <summary>Optional desktop settings; unavailable WinRT services must not stop an unpackaged app.</summary>
+/// <summary>Read desktop appearance via Win32; avoid shell-dependent WinRT notification services.</summary>
 internal sealed class SystemAppearance : IDisposable
 {
-    private readonly UISettings? ui;
-    private readonly AccessibilitySettings? accessibility;
     private readonly HashSet<string> reportedFailures = new();
-    private bool colorSubscribed, contrastSubscribed;
+    private readonly SubclassProc callback;
+    private IntPtr windowHandle;
     private Action? changed;
+    private bool attached;
+    private static readonly Color DefaultAccent = Color.FromArgb(255, 112, 129, 215);
 
-    internal SystemAppearance()
-    {
-        ui = OptionalAppearance.Read<UISettings?>(() => new UISettings(), () => null, e => Report("UISettings unavailable", e));
-        accessibility = OptionalAppearance.Read<AccessibilitySettings?>(() => new AccessibilitySettings(), () => null, e => Report("AccessibilitySettings unavailable", e));
-    }
+    internal SystemAppearance() { callback = OnWindowMessage; }
 
     private void Report(string operation, Exception error)
     {
@@ -27,59 +23,73 @@ internal sealed class SystemAppearance : IDisposable
             StartupDiagnostics.Log(operation, error);
     }
 
-    // Each event is independent. Mark it subscribed only if the add accessor
-    // completes; 0x80070490 is possible on unattended desktop sessions.
-    internal void Subscribe(Action callback)
+    // The HWND belongs to our UI thread. The subclass forwards every message.
+    // If unavailable, Window.Activated and ActualThemeChanged still refresh appearance.
+    internal void Subscribe(IntPtr hwnd, Action onChanged)
     {
-        changed = callback;
-        if (ui != null && !colorSubscribed)
-            colorSubscribed = OptionalAppearance.Try(() => ui.ColorValuesChanged += OnColorChanged, e => Report("Accent notifications unavailable", e));
-        if (accessibility != null && !contrastSubscribed)
-            contrastSubscribed = OptionalAppearance.Try(() => accessibility.HighContrastChanged += OnContrastChanged, e => Report("High-contrast notifications unavailable", e));
+        changed = onChanged;
+        if (attached || hwnd == IntPtr.Zero) return;
+        windowHandle = hwnd;
+        attached = OptionalAppearance.Read(() => SetWindowSubclass(hwnd, callback, new UIntPtr(1), UIntPtr.Zero),
+            () => false, e => Report("Appearance notifications unavailable", e));
     }
 
-    private void OnColorChanged(UISettings sender, object args) => changed?.Invoke();
-    private void OnContrastChanged(AccessibilitySettings sender, object args) => changed?.Invoke();
+    private IntPtr OnWindowMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, UIntPtr id, UIntPtr data)
+    {
+        // WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_DWMCOLORIZATIONCOLORCHANGED.
+        if (message is 0x001A or 0x0015 or 0x031A or 0x0320)
+            try { changed?.Invoke(); }
+            catch (Exception e) { Report("Queue appearance notification", e); }
+        if (message == 0x0082) // WM_NCDESTROY
+        {
+            if (attached) RemoveWindowSubclass(hwnd, callback, new UIntPtr(1));
+            attached = false;
+            windowHandle = IntPtr.Zero;
+            changed = null;
+        }
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
 
     internal AppearanceSnapshot Read()
     {
-        var defaultAccent = Color.FromArgb(255, 112, 129, 215);
-        var accent = ui == null ? defaultAccent :
-            OptionalAppearance.Read(() => ui.GetColorValue(UIColorType.Accent), () => defaultAccent, e => Report("Accent unavailable", e));
-        var highContrast = accessibility == null ? ReadNativeContrast() :
-            OptionalAppearance.Read(() => accessibility.HighContrast, ReadNativeContrast, e => Report("High-contrast setting unavailable", e));
-        var animations = ui == null ? ReadNativeAnimations() :
-            OptionalAppearance.Read(() => ui.AnimationsEnabled, ReadNativeAnimations, e => Report("Animation setting unavailable", e));
-        return new AppearanceSnapshot(accent, highContrast, animations);
+        var accent = OptionalAppearance.Read(() =>
+        {
+            if (DwmGetColorizationColor(out uint color, out _) < 0) return DefaultAccent;
+            return Color.FromArgb(255, (byte)(color >> 16), (byte)(color >> 8), (byte)color);
+        }, () => DefaultAccent, e => Report("Desktop accent unavailable", e));
+        return new AppearanceSnapshot(accent, ReadNativeContrast(), ReadNativeAnimations());
     }
 
     public void Dispose()
     {
         changed = null;
-        if (colorSubscribed && ui != null)
-            OptionalAppearance.Try(() => ui.ColorValuesChanged -= OnColorChanged, e => Report("Accent notification cleanup", e));
-        if (contrastSubscribed && accessibility != null)
-            OptionalAppearance.Try(() => accessibility.HighContrastChanged -= OnContrastChanged, e => Report("Contrast notification cleanup", e));
-        colorSubscribed = contrastSubscribed = false;
+        if (attached && windowHandle != IntPtr.Zero)
+        {
+            // Keep the callback rooted until native teardown, even if removal fails.
+            if (OptionalAppearance.Read(() => RemoveWindowSubclass(windowHandle, callback, new UIntPtr(1)),
+                    () => false, e => Report("Appearance notification cleanup", e)))
+            {
+                attached = false;
+                windowHandle = IntPtr.Zero;
+            }
+        }
     }
 
-    // Win32 fallbacks are read-only and do not alter the user's accessibility settings.
     private bool ReadNativeContrast() => OptionalAppearance.Read(() =>
     {
         var setting = new HighContrastInfo { Size = (uint)Marshal.SizeOf<HighContrastInfo>() };
-        // Unknown contrast preference: allow the native XAML theme to style controls.
+        // Unknown contrast preference: use the native XAML theme to style controls.
         return !GetHighContrast(0x0042, setting.Size, ref setting, 0) || (setting.Flags & 1u) != 0;
-    }, () => true, e => Report("Win32 contrast fallback unavailable", e));
+    }, () => true, e => Report("Desktop contrast unavailable", e));
 
     private bool ReadNativeAnimations() => OptionalAppearance.Read(() =>
         GetAnimations(0x1042, 0, out int setting, 0) && setting != 0,
-        () => false, e => Report("Win32 animation fallback unavailable", e));
+        () => false, e => Report("Desktop animation preference unavailable", e));
 
     [StructLayout(LayoutKind.Sequential)]
     private struct HighContrastInfo
     {
-        internal uint Size;
-        internal uint Flags;
+        internal uint Size, Flags;
         internal IntPtr DefaultScheme;
     }
 
@@ -90,4 +100,21 @@ internal sealed class SystemAppearance : IDisposable
     [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetAnimations(uint action, uint size, out int setting, uint flags);
+
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmGetColorizationColor(out uint color, [MarshalAs(UnmanagedType.Bool)] out bool opaque);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate IntPtr SubclassProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, UIntPtr id, UIntPtr data);
+
+    [DllImport("comctl32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr id, UIntPtr data);
+
+    [DllImport("comctl32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RemoveWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr id);
+
+    [DllImport("comctl32.dll", ExactSpelling = true)]
+    private static extern IntPtr DefSubclassProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
 }

@@ -1,0 +1,11 @@
+core/target/
+android/.gradle/
+android/local.properties
+android/**/build/
+android/app/src/main/jniLibs/
+windows/**/bin/
+windows/**/obj/
+windows/NativeBrowser/native/*.dll
+artifacts/
+*.jks
+*.keystore

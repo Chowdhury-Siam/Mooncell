@@ -1,4 +1,4 @@
-# Mooncell v0.8.8
+# Mooncell v0.8.9
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,12 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.9 — Android download notification permission
+
+- Declare and request the Android 13+ notification permission when the user starts a download; decline does not prevent transfers.
+- Check notification permission before progress updates; handle permission revocation without crashing the service.
+- Keep Android lint enabled and print its full failure report in CI.
 
 ## v0.8.8 — Build compatibility and persistence regression fix
 

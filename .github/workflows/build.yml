@@ -51,6 +51,19 @@ jobs:
       - name: Assemble Android APK
         working-directory: android
         run: gradle --no-daemon :app:assembleDebug :app:lintDebug
+      - name: Print complete Android lint report on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [ -d android/app/build ]; then
+            find android/app/build -type f -name 'lint-results-debug.txt' -print -exec cat {} \;
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: Mooncell-Android-lint-report
+          path: android/app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
       - name: Build optional signed release
         if: github.event_name != 'pull_request'
         working-directory: android

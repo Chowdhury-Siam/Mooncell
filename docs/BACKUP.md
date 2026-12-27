@@ -1,4 +1,4 @@
-# Mooncell v0.8.11 backup and restore
+# Mooncell v0.8.12 backup and restore
 
 The new `.mcb` file is an authenticated encrypted snapshot, not a copy of the browser engine's user-data directories. Choose **Settings → Backup & Restore → Complete browser backup**, enter a password of at least eight characters and select data. Store the password separately; it cannot be recovered. The legacy single-profile `.nbb` workflow remains available.
 

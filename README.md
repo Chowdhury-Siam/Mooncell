@@ -1,4 +1,4 @@
-# Mooncell v0.8.9
+# Mooncell v0.8.10
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,11 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.10 — Windows deployment and startup
+
+- Self-contained .NET and Windows App SDK runtime, branded executable and installer, and WebView2 prerequisite installation.
+- Launch diagnostics and installed-app startup verification before the Windows artifact is released.
 
 ## v0.8.9 — Android download notification permission
 
@@ -52,7 +57,7 @@ The oversized title, search bar and separate filter rows are replaced by a singl
 
 ## GitHub Actions
 
-Extract the source into your repository root (including `.github`), commit and push. Run **Build Mooncell**. The workflow builds Android ARM64 and Windows x64 packages. For Android tests, run **Native runtime smoke tests** on a provider exposing multi-profile. Windows needs x64 .NET 8 Desktop Runtime, Windows App Runtime 1.8 and Evergreen WebView2 Runtime. Release/signing options: [docs/RELEASING.md](docs/RELEASING.md).
+Extract the source into your repository root (including `.github`), commit and push. Run **Build Mooncell**. The workflow builds Android ARM64 and Windows x64 packages. For Android tests, run **Native runtime smoke tests** on a provider exposing multi-profile. Windows setup bundles .NET and Windows App SDK, and installs Evergreen WebView2 if missing. The portable ZIP needs the shared WebView2 runtime already installed. Release/signing options: [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Validation boundaries
 

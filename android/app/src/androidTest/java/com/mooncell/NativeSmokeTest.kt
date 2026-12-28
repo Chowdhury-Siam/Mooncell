@@ -14,6 +14,17 @@ import kotlin.concurrent.thread
 
 @RunWith(AndroidJUnit4::class)
 class NativeSmokeTest {
+    @Test fun downloadRangeBatchesAreContiguous(){
+        val total=10L*1024*1024+31
+        val batch=RangeTransfer.batch(17,total)
+        assertEquals(4,batch.size)
+        assertEquals(17L,batch.first().first)
+        assertTrue(batch.zipWithNext().all{(a,b)->a.last+1==b.first})
+        val tail=RangeTransfer.batch(batch.last().last+1,total)
+        assertEquals(total-1,tail.last().last)
+        assertTrue(RangeTransfer.batch(total,total).isEmpty())
+        assertEquals(Long.MAX_VALUE-2..Long.MAX_VALUE-1,RangeTransfer.batch(Long.MAX_VALUE-2,Long.MAX_VALUE).single())
+    }
     @Test fun downloadsFollowRedirectsWithDestinationCookies(){
         val server=ServerSocket(0,16,InetAddress.getByName("127.0.0.1"))
         val base="http://127.0.0.1:${server.localPort}"

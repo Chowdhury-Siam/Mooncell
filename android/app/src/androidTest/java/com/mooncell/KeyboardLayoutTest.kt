@@ -29,6 +29,40 @@ class KeyboardLayoutTest {
         throw AssertionError("Timed out waiting for "+label)
     }
 
+    @Test fun openingAddressEditorSelectsEntireUrl() {
+        val ctx=ApplicationProvider.getApplicationContext<android.content.Context>()
+        val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
+        val info=automation.serviceInfo
+        info.flags=info.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        automation.serviceInfo=info
+        fun node(predicate:(AccessibilityNodeInfo)->Boolean):AccessibilityNodeInfo?{
+            fun find(value:AccessibilityNodeInfo):AccessibilityNodeInfo?{
+                if(value.isVisibleToUser&&predicate(value))return value
+                for(i in 0 until value.childCount)value.getChild(i)?.let{find(it)?.let{return it}}
+                return null
+            }
+            return automation.windows.asSequence().mapNotNull{it.root}.filter{it.packageName?.toString()==ctx.packageName}.mapNotNull{find(it)}.firstOrNull()
+        }
+        val url="https://127.0.0.1:9/mooncell-address-selection"
+        NativeCore.path=ctx.filesDir.resolve("browser.sqlite").absolutePath
+        val fixture=(NativeCore.call("new_tab","profile" to 1L,"url" to url,"activate" to true) as Number).toLong()
+        try{
+            ActivityScenario.launch(MainActivity::class.java).use{
+                val input=await("collapsed URL"){node{it.text?.toString()==url}}
+                val rect=Rect().apply{input.getBoundsInScreen(this)}
+                val start=SystemClock.uptimeMillis()
+                for(action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)){
+                    val event=MotionEvent.obtain(start,SystemClock.uptimeMillis(),action,rect.exactCenterX(),rect.exactCenterY(),0)
+                    event.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+                    try{assertTrue(automation.injectInputEvent(event,true))}finally{event.recycle()}
+                }
+                await("whole address selected"){
+                    node{it.isEditable&&it.text?.toString()==url&&it.textSelectionStart==0&&it.textSelectionEnd==url.length}
+                }
+            }
+        }finally{NativeCore.call("close_tab","profile" to 1L,"id" to fixture)}
+    }
+
     @Test fun bottomAddressBarTracksImeWithoutPanning() {
         assumeTrue(Build.VERSION.SDK_INT>=30)
         val ctx=ApplicationProvider.getApplicationContext<android.content.Context>()

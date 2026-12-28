@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.IO.Compression;
 using System.Text.RegularExpressions;
 namespace NativeBrowser;
 
@@ -31,6 +32,18 @@ internal static class ChromeExtensionImport
                             using var manifest=ReadManifest(folder);
                             var version=manifest.RootElement.GetProperty("version").GetString()??"";
                             var name=manifest.RootElement.GetProperty("name").GetString()??id;
+                            if(name.StartsWith("__MSG_",StringComparison.OrdinalIgnoreCase)&&name.EndsWith("__")&&name.Length>8){
+                                try{
+                                    var locale=manifest.RootElement.GetProperty("default_locale").GetString()??"";
+                                    if(Regex.IsMatch(locale,@"^[a-zA-Z0-9_-]{1,32}$")){
+                                        var messages=Path.Combine(folder,"_locales",locale,"messages.json");
+                                        if(File.Exists(messages)&&Regular(messages)&&new FileInfo(messages).Length<1024*1024){
+                                            using var localized=JsonDocument.Parse(File.ReadAllText(messages));
+                                            name=localized.RootElement.GetProperty(name[6..^2]).GetProperty("message").GetString()??id;
+                                        }
+                                    }
+                                }catch{}
+                            }
                             if(name.StartsWith("__MSG_",StringComparison.OrdinalIgnoreCase))name=id;
                             result.Add(new(label,id,name,version,folder));break;
                         }catch{}
@@ -39,6 +52,57 @@ internal static class ChromeExtensionImport
             }catch{}
         }
         return result.OrderBy(x=>x.Name,StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+    internal const string StoreHome="https://chromewebstore.google.com/";
+    internal static string StoreUrl(string? input){
+        if(string.IsNullOrWhiteSpace(input))return StoreHome;
+        if(!Uri.TryCreate(input.Trim(),UriKind.Absolute,out var uri)||uri.Scheme!="https"||
+            !uri.IsDefaultPort||!string.IsNullOrEmpty(uri.UserInfo)||uri.Host!="chromewebstore.google.com")
+            throw new InvalidOperationException("Paste an HTTPS link from chromewebstore.google.com.");
+        return uri.AbsoluteUri;
+    }
+    // Only unpacked ZIPs from trusted developers. Never execute files, follow links,
+    // overwrite existing paths, or extract outside the generated staging directory.
+    internal static string ExtractZip(string archive,string managedRoot){
+        if(new FileInfo(archive).Length>100L*1024*1024)throw new InvalidOperationException("ZIP exceeds 100 MiB.");
+        Directory.CreateDirectory(managedRoot);
+        var stage=Path.Combine(managedRoot,"stage-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(stage);
+        try{
+            using(var zip=ZipFile.OpenRead(archive)){
+                if(zip.Entries.Count>5000)throw new InvalidOperationException("Too many ZIP entries.");
+                long total=0;
+                foreach(var entry in zip.Entries){
+                    var name=entry.FullName.Replace('\\','/');
+                    var directory=name.EndsWith('/');
+                    var parts=name.TrimEnd('/').Split('/');
+                    if(parts.Length>32||parts.Any(part=>part.Length==0||part=="."||part==".."||part.EndsWith('.')||part.EndsWith(' ')||
+                        part.Any(ch=>ch<32||"<>:\"|?*".Contains(ch))||Regex.IsMatch(part,@"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)",RegexOptions.IgnoreCase)))
+                        throw new InvalidOperationException("Unsafe ZIP entry name.");
+                    var unixType=(entry.ExternalAttributes>>16)&0xF000;
+                    if((unixType!=0&&unixType!=0x8000&&unixType!=0x4000)|| (entry.ExternalAttributes&0x400)!=0)
+                        throw new InvalidOperationException("Links and special files are not supported.");
+                    var target=Path.GetFullPath(Path.Combine(stage,Path.Combine(parts)));
+                    if(!target.StartsWith(Path.GetFullPath(stage)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("ZIP entry is outside the extension folder.");
+                    if(directory){Directory.CreateDirectory(target);continue;}
+                    if(entry.Length>100L*1024*1024-total)throw new InvalidOperationException("Unpacked extension exceeds 100 MiB.");
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    using var input=entry.Open();using var output=new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+                    var buffer=new byte[32768];int read;
+                    while((read=input.Read(buffer,0,buffer.Length))>0){
+                        total+=read;if(total>100L*1024*1024)throw new InvalidOperationException("Unpacked extension exceeds 100 MiB.");
+                        output.Write(buffer,0,read);
+                    }
+                }
+            }
+            var source=stage;
+            if(!File.Exists(Path.Combine(source,"manifest.json"))){
+                var dirs=Directory.GetDirectories(stage);
+                if(dirs.Length!=1||Directory.GetFiles(stage).Length!=0)throw new InvalidOperationException("ZIP must contain one unpacked extension folder.");
+                source=dirs[0];
+            }
+            return Copy(source,managedRoot);
+        }finally{try{Directory.Delete(stage,true);}catch{}}
     }
     private static Version VersionKey(string path)=>Version.TryParse(Path.GetFileName(path).Split('_')[0],out var v)?v:new Version(0,0);
     internal static string Copy(string source,string managedRoot){

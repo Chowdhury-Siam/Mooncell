@@ -68,24 +68,39 @@ jobs:
           name: Mooncell-Android-lint-report
           path: android/app/build/reports/lint-results-debug.*
           if-no-files-found: ignore
-      - name: Build optional signed release
+      - name: Build and verify permanently signed Android release
         if: github.event_name != 'pull_request'
         working-directory: android
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          EXPECTED_SIGNER: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
           BROWSER_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           BROWSER_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           BROWSER_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then echo "No release signing key; debug APK is available."; exit 0; fi
-          export BROWSER_KEYSTORE="$RUNNER_TEMP/native-browser-release.jks"
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] && [ -z "$EXPECTED_SIGNER" ] && [ -z "$BROWSER_KEYSTORE_PASSWORD" ] && [ -z "$BROWSER_KEY_ALIAS" ] && [ -z "$BROWSER_KEY_PASSWORD" ]; then
+            echo "::warning::No permanent release signing configuration. Debug artifact is for testing only; stable publication requires signing."
+            exit 0
+          fi
+          for setting in KEYSTORE_BASE64 EXPECTED_SIGNER BROWSER_KEYSTORE_PASSWORD BROWSER_KEY_ALIAS BROWSER_KEY_PASSWORD; do
+            if [[ -z "${!setting}" ]]; then echo "::error::Incomplete Android signing configuration: $setting. See docs/RELEASING.md."; exit 1; fi
+          done
+          umask 077
+          export BROWSER_KEYSTORE="$(mktemp "$RUNNER_TEMP/mooncell-release.XXXXXX.jks")"
           trap 'rm -f "$BROWSER_KEYSTORE"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$BROWSER_KEYSTORE"
           gradle --no-daemon :app:assembleRelease
+          apk=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" |
+            python3 ../scripts/verify_android_signer.py > app/build/outputs/apk/release/signing-sha256.txt
+          cat app/build/outputs/apk/release/signing-sha256.txt
       - uses: actions/upload-artifact@v4
         with:
           name: Mooncell-Android-arm64-release
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/apk/release/signing-sha256.txt
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
@@ -302,10 +317,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp release-artifacts/Mooncell-Android-arm64-debug/*.apk dist/Mooncell-Android-arm64-debug.apk
-          if [ -d release-artifacts/Mooncell-Android-arm64-release ]; then
-            cp release-artifacts/Mooncell-Android-arm64-release/*.apk dist/Mooncell-Android-arm64-release.apk
+          android_release=release-artifacts/Mooncell-Android-arm64-release
+          if [[ ! -s "$android_release/app-release.apk" || ! -s "$android_release/signing-sha256.txt" ]]; then
+            echo "::error::Stable release blocked: set up the permanent Android signing key and certificate fingerprint (docs/RELEASING.md). Debug APKs are not published as stable updates."
+            exit 1
           fi
+          cp "$android_release/app-release.apk" dist/Mooncell-Android-arm64-release.apk
+          cp "$android_release/signing-sha256.txt" dist/Mooncell-Android-signing-sha256.txt
           cp release-artifacts/Mooncell-Windows-installer/*.exe dist/
           (cd release-artifacts/Mooncell-Windows-x64 && zip -qr ../../dist/Mooncell-Windows-x64.zip .)
       - name: Publish stable release

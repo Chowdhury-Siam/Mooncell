@@ -9,7 +9,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicInteger
-import java.io.InputStream
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -36,71 +35,98 @@ object Downloads {
     fun clearPrivate(){privateRecords.clear()}
     fun list(profile:Long, privateMode:Boolean):List<JSONObject> =
         if(privateMode) privateRecords.values.sortedBy{it.optLong("id")} else NativeCore.list("downloads","profile" to profile)
-    private data class WebResponse(val uri:String,val statusCode:Int,val headers:Map<String,String>,val body:InputStream,val authenticated:Boolean)
-    fun startUrl(activity:MainActivity,profile:Long,privateMode:Boolean,url:String,agent:String?,disposition:String?,mime:String?,cookie:String?,finished:()->Unit){
-        worker.execute{
-            var connection:HttpURLConnection?=null
+    private fun fileName(url:String,disposition:String?,mime:String?)=URLUtil.guessFileName(url,disposition,mime)
+        .replace(Regex("[^\\p{L}\\p{N} ._()\\-]"),"_").trim('.',' ').take(128).ifBlank{"download"}
+
+    // Follow ordinary HTTP redirects, obtaining cookies for each destination
+    // from this profile only. Never forward the original Cookie header blindly.
+    internal data class DownloadResponse(val connection:HttpURLConnection,val authenticated:Boolean)
+    internal fun openDownload(url:String,agent:String?,cookies:(String)->String?,cancel:()->Boolean):DownloadResponse{
+        var target=URL(url);var authenticated=false
+        repeat(11){hop->
+            check(!cancel()){"Download cancelled"}
+            require(target.protocol in listOf("http","https")&&target.userInfo==null){"Unsupported download URL"}
+            val c=(target.openConnection() as HttpURLConnection).apply{
+                instanceFollowRedirects=false;connectTimeout=15000;readTimeout=30000
+                setRequestProperty("Accept-Encoding","identity")
+                agent?.takeIf{it.isNotBlank()}?.let{setRequestProperty("User-Agent",it)}
+                cookies(target.toString())?.takeIf{it.isNotBlank()}?.let{setRequestProperty("Cookie",it);authenticated=true}
+            }
             try{
-                val target=URL(url);require(target.protocol in listOf("http","https")&&target.userInfo==null)
-                val c=(target.openConnection() as HttpURLConnection).apply{
-                    instanceFollowRedirects=false;connectTimeout=15000;readTimeout=30000
-                    setRequestProperty("Accept-Encoding","identity")
-                    agent?.let{setRequestProperty("User-Agent",it)}
-                    cookie?.takeIf{it.isNotBlank()}?.let{setRequestProperty("Cookie",it)}
-                };connection=c
-                val status=c.responseCode;require(status in 200..299){"Download returned HTTP $status; redirected or POST downloads may require opening the direct URL"}
-                val headers=c.headerFields.filterKeys{it!=null}.mapValues{it.value.joinToString(",")}.toMutableMap()
-                if(headers.keys.none{it.equals("content-disposition",true)})disposition?.let{headers["content-disposition"]=it}
-                if(headers.keys.none{it.equals("content-type",true)})mime?.let{headers["content-type"]=it}
-                val body=object:java.io.FilterInputStream(c.inputStream){override fun close(){try{super.close()}finally{c.disconnect()}}}
-                connection=null
-                activity.runOnUiThread{start(activity,profile,privateMode,WebResponse(url,status,headers,body,!cookie.isNullOrBlank()),finished)}
-            }catch(e:Exception){connection?.disconnect();activity.runOnUiThread{activity.toast(e.message?:"Download failed")}}
+                val status=c.responseCode
+                if(status in listOf(301,302,303,307,308)){
+                    require(hop<10){"Too many download redirects"}
+                    val location=c.getHeaderField("Location")?:error("Missing redirect location")
+                    val next=URL(target,location)
+                    require(next.protocol in listOf("http","https")&&next.userInfo==null&&!(target.protocol=="https"&&next.protocol!="https")){"Unsafe download redirect"}
+                    target=next;c.disconnect()
+                }else{
+                    require(status in 200..299&&status!=206){"Download returned HTTP $status"}
+                    return DownloadResponse(c,authenticated)
+                }
+            }catch(e:Exception){c.disconnect();throw e}
         }
+        error("Too many download redirects")
     }
-    private fun start(activity:MainActivity, profile:Long, privateMode:Boolean,response:WebResponse,finished:()->Unit){
-        val body=response.body
-        val header:(String)->String?={name->response.headers.entries.firstOrNull{it.key.equals(name,true)}?.value}
-        val filename=URLUtil.guessFileName(response.uri,header("content-disposition"),header("content-type"))
-            .replace(Regex("[^\\p{L}\\p{N} ._()\\-]"),"_").trim('.',' ').take(128).ifBlank{"download"}
-        val folder=File(activity.filesDir,"downloads/profile-$profile").apply{mkdirs()}
-        val file=try{File.createTempFile("download-", ".part", folder)}catch(e:Exception){body.close();activity.toast(e.message?:"Cannot save");return}
-        val target=File(folder,"${file.nameWithoutExtension}-$filename")
-        val expected=header("content-length")?.toLongOrNull()?.coerceAtLeast(0)?:0
-        val id=try{if(privateMode)privateId.getAndDecrement() else (NativeCore.call("download_add","profile" to profile,"name" to filename,"path" to target.absolutePath,"total" to expected) as Number).toLong()}
-        catch(e:Exception){body.close();file.delete();activity.toast(e.message?:"Cannot record download");return}
-        val validator=header("etag")
-        val resumable=!privateMode && !response.authenticated && response.statusCode==200 && expected>0 && response.uri.startsWith("https://",true) &&
-            validator!=null && validator.startsWith("\"") && validator.endsWith("\"") &&
-            header("accept-ranges")?.equals("bytes",true)==true &&
-            (header("content-encoding")==null||header("content-encoding")?.equals("identity",true)==true)
-        if(resumable)runCatching{NativeCore.call("download_resume_set","profile" to profile,"id" to id,"url" to response.uri,"etag" to validator!!,"partial" to file.absolutePath)}
-        val canResume=resumable && runCatching{NativeCore.call("download_resume_get","profile" to profile,"id" to id) is JSONObject}.getOrDefault(false)
-        val cancel=AtomicInteger(0);jobs[id]=cancel;service(activity)
-        fun update(state:String,received:Long){
-            if(privateMode) privateRecords[id]=JSONObject().put("id",id).put("name",filename).put("path",target.absolutePath).put("status",state).put("received",received).put("total",expected)
-            else NativeCore.call("download_update","profile" to profile,"id" to id,"status" to state,"received" to received,"total" to expected)
-        }
-        worker.execute {
-            var received=0L;var last=0L
-            try{
-                update("In progress",received)
-                body.use{input->file.outputStream().use{output->
-                    val buffer=ByteArray(64*1024)
-                    while(cancel.get()==0){val n=input.read(buffer);if(n<0)break;output.write(buffer,0,n);received+=n
-                        if(received-last>=1024*1024){update("In progress",received);last=received}
+
+    fun startUrl(activity:MainActivity,profile:Long,privateMode:Boolean,url:String,agent:String?,disposition:String?,mime:String?,cookies:(String)->String?,finished:()->Unit){
+        var partial:File?=null
+        try{
+            val folder=File(activity.filesDir,"downloads/profile-$profile").apply{mkdirs()}
+            val file=File.createTempFile("download-", ".part", folder);partial=file
+            var name=fileName(url,disposition,mime)
+            var target=File(folder,"${file.nameWithoutExtension}-$name")
+            val id=if(privateMode)privateId.getAndDecrement() else (NativeCore.call("download_add","profile" to profile,"name" to name,"path" to target.absolutePath,"total" to 0L) as Number).toLong()
+            val flag=AtomicInteger(0);jobs[id]=flag
+            var expected=0L
+            fun update(state:String,received:Long){
+                if(privateMode)privateRecords[id]=JSONObject().put("id",id).put("name",name).put("path",target.absolutePath).put("status",state).put("received",received).put("total",expected)
+                else NativeCore.call("download_update","profile" to profile,"id" to id,"status" to state,"received" to received,"total" to expected)
+            }
+            if(privateMode)update("In progress",0)
+            service(activity)
+            worker.execute{
+                var connection:HttpURLConnection?=null;var received=0L;var canResume=false
+                try{
+                    val opened=openDownload(url,agent,cookies){flag.get()!=0}
+                    val c=opened.connection;connection=c
+                    name=fileName(c.url.toString(),c.getHeaderField("Content-Disposition")?:disposition,c.contentType?:mime)
+                    target=File(folder,"${file.nameWithoutExtension}-$name")
+                    expected=c.getHeaderField("Content-Length")?.toLongOrNull()?.coerceAtLeast(0)?:0L
+                    if(!privateMode)NativeCore.call("download_metadata","profile" to profile,"id" to id,"name" to name,"path" to target.absolutePath)
+                    val validator=c.getHeaderField("ETag")
+                    val resumable=!privateMode&&!opened.authenticated&&c.responseCode==200&&expected>0&&c.url.protocol=="https"&&validator!=null&&validator.startsWith('"')&&validator.endsWith('"')&&c.getHeaderField("Accept-Ranges")?.equals("bytes",true)==true&&(c.contentEncoding==null||c.contentEncoding.equals("identity",true))
+                    if(resumable){
+                        canResume=runCatching{NativeCore.call("download_resume_set","profile" to profile,"id" to id,"url" to c.url.toString(),"etag" to validator!!,"partial" to file.absolutePath);true}.getOrDefault(false)
                     }
-                }}
-                if(cancel.get()==2){file.delete();if(!privateMode)clearResume(profile,id);update("Cancelled",received)}
-                else if(cancel.get()==1 || (canResume && received!=expected)){
-                    if(!canResume)file.delete()
-                    update(if(canResume)"Paused" else "Interrupted",received)
-                }else if(!file.renameTo(target)){if(!canResume)file.delete();update("Failed",received)}
-                else {if(!privateMode)clearResume(profile,id);update("Completed",received)}
-            }catch(e:Exception){if(!canResume || cancel.get()==2){file.delete();if(!privateMode)runCatching{clearResume(profile,id)}}
-                runCatching{update(if(cancel.get()==2)"Cancelled" else if(canResume)"Paused" else "Failed",received)}}
-            finally{jobs.remove(id);activity.runOnUiThread{finished()}}
-        }
+                    update("In progress",0)
+                    c.inputStream.use{input->file.outputStream().use{output->
+                        val buffer=ByteArray(64*1024);var last=0L;var lastAt=android.os.SystemClock.elapsedRealtime()
+                        while(flag.get()==0){
+                            val n=input.read(buffer);if(n<0)break
+                            output.write(buffer,0,n);received+=n
+                            val now=android.os.SystemClock.elapsedRealtime()
+                            if(received-last>=1024*1024||now-lastAt>=750){update("In progress",received);last=received;lastAt=now}
+                        }
+                    }}
+                    if(flag.get()==2){file.delete();if(!privateMode)clearResume(profile,id);update("Cancelled",received)}
+                    else if(flag.get()==1||(expected>0&&received!=expected)){
+                        if(!canResume)file.delete()
+                        update(if(canResume)"Paused" else "Interrupted",received)
+                    }else{
+                        check(file.renameTo(target)){"Cannot finalize downloaded file"}
+                        if(!privateMode)clearResume(profile,id)
+                        update("Completed",received)
+                    }
+                }catch(e:Exception){
+                    if(!canResume||flag.get()==2){file.delete();if(!privateMode)runCatching{clearResume(profile,id)}}
+                    runCatching{update(if(flag.get()==2)"Cancelled" else if(canResume)"Paused" else "Failed",received)}
+                    if(flag.get()==0)activity.runOnUiThread{activity.toast(e.message?:"Download failed")}
+                }finally{
+                    connection?.disconnect();jobs.remove(id);activity.runOnUiThread{finished()}
+                }
+            }
+        }catch(e:Exception){partial?.delete();activity.toast(e.message?:"Cannot start download")}
     }
     // Anonymous HTTPS range requests only. Never append without the original strong validator.
     fun resume(activity:MainActivity,profile:Long,id:Long,finished:()->Unit){
@@ -144,12 +170,24 @@ object Downloads {
         if(info!=null){val root=File(activity.filesDir,"downloads/profile-$profile").canonicalFile;val file=File(info.getString("partial")).canonicalFile;if(file.path.startsWith(root.path+File.separator))file.delete()}
         NativeCore.call("download_remove","profile" to profile,"id" to id)
     }
-    fun share(activity:MainActivity,path:String){
+    fun completedFile(activity:MainActivity,path:String):File{
         val file=File(path).canonicalFile
         val root=File(activity.filesDir,"downloads").canonicalFile
         require(file.isFile && file.path.startsWith(root.path+File.separator)){"File not found"}
+        return file
+    }
+    private fun mime(file:File)=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())?:"application/octet-stream"
+    fun open(activity:MainActivity,path:String){
+        val file=completedFile(activity,path)
         val uri=FileProvider.getUriForFile(activity,"${activity.packageName}.downloads",file)
-        val intent=Intent(Intent.ACTION_SEND).setType("application/octet-stream").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        activity.startActivity(Intent.createChooser(intent,"Share or save download"))
+        val intent=Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime(file)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        activity.startActivity(Intent.createChooser(intent,"Open download"))
+    }
+    fun share(activity:MainActivity,path:String){
+        val file=completedFile(activity,path)
+        val uri=FileProvider.getUriForFile(activity,"${activity.packageName}.downloads",file)
+        val intent=Intent(Intent.ACTION_SEND).setType(mime(file)).putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        intent.clipData=android.content.ClipData.newRawUri("Download",uri)
+        activity.startActivity(Intent.createChooser(intent,"Share download"))
     }
 }

@@ -23,6 +23,9 @@ internal sealed class BrowserWindow : Window
         public string? PendingUrl;
     }
     private readonly Grid root=new();
+    private readonly Grid appSurface=new();
+    private bool appLockEnabled,appLocked=true;
+    private Border? unlockOverlay;
     private readonly MaterialPalette palette=new();
     private readonly SystemAppearance appearance=new();
     private AppearanceSnapshot? lastAppearance;
@@ -154,7 +157,7 @@ internal sealed class BrowserWindow : Window
     }
     private void RememberExtension(string id,string? folder){
         var index=ExtensionFolders();if(folder==null)index.Remove(id);else index[id]=folder;
-        File.WriteAllText(ExtensionIndex,JsonSerializer.Serialize(index));
+        var next=ExtensionIndex+".tmp";File.WriteAllText(next,JsonSerializer.Serialize(index));File.Move(next,ExtensionIndex,true);
     }
     private static string? ExtensionPage(string id,string folder,bool popup,bool side=false){
         try{
@@ -262,7 +265,7 @@ internal sealed class BrowserWindow : Window
         pageFrame.Child=browserArea;Grid.SetRow(pageFrame,2);root.Children.Add(pageFrame);
         root.SizeChanged+=(_,_)=>{if(sideView!=null){sideFrame.Width=Math.Clamp(root.ActualWidth*.35,220,400);if(root.ActualWidth<560)CloseExtensionSide();}};
         var footer=new StackPanel();footer.Children.Add(progress);footer.Children.Add(status);Grid.SetRow(footer,3);root.Children.Add(footer);
-        Content=root;
+        appSurface.Children.Add(root);Content=appSurface;
         root.ActualThemeChanged+=(_,_)=>AppearanceChanged();
         try{appearance.Subscribe(WinRT.Interop.WindowNative.GetWindowHandle(this),AppearanceChanged);}
         catch(Exception e){StartupDiagnostics.Log("Install appearance notifications",e);}
@@ -291,13 +294,18 @@ internal sealed class BrowserWindow : Window
                     if(closed)return;
                     StartupDiagnostics.Mark("Window loaded; initialize theme");
                     RefreshPalette();
-                    if(smokeReport!=null){if(startupOnly)await RunStartupSmoke(smokeReport);else await RunSmoke(smokeReport);}
-                    else await Run(async()=>{try{await Start();}catch(Exception error){StartupDiagnostics.Failure("Initialize browser",error);throw;}});
+                    if(smokeReport!=null){appLocked=false;if(startupOnly)await RunStartupSmoke(smokeReport);else await RunSmoke(smokeReport);}
+                    else{
+                        try{appLockEnabled=Core.Call("app_lock_status").GetBoolean();}
+                        catch(Exception error){ShowAppLock(error.Message);return;}
+                        if(appLockEnabled)ShowAppLock();
+                        else{appLocked=false;await Run(async()=>{try{await Start();}catch(Exception error){StartupDiagnostics.Failure("Initialize browser",error);throw;}});}
+                    }
                 }catch(Exception error){StartupDiagnostics.Failure("Window loaded startup",error);}
             }))StartupDiagnostics.Failure("Queue startup",new InvalidOperationException("UI dispatcher unavailable"));
         };
         maintenanceTimer.Tick+=async(_,_)=>{try{await UpdateSubscriptions();}catch{}};maintenanceTimer.Start();
-        Closed+=(_,_)=>{closed=true;lastAnimatedTab=null;maintenanceTimer.Stop();appearance.Dispose();CloseExtensionSide();foreach(var download in liveDownloads.Values.ToList())try{download.Cancel();}catch{} foreach(var tab in tabs.Concat(parkedProfiles.Values.SelectMany(x=>x)).ToList())Dispose(tab);parkedProfiles.Clear();};
+        Closed+=(_,_)=>{closed=true;DirectDownloads.PauseAll();lastAnimatedTab=null;maintenanceTimer.Stop();appearance.Dispose();CloseExtensionSide();foreach(var (id,download) in liveDownloads.ToList())try{if(id<0)download.Cancel();else if(download.State==CoreWebView2DownloadState.InProgress)download.Pause();}catch{} foreach(var tab in tabs.Concat(parkedProfiles.Values.SelectMany(x=>x)).ToList())Dispose(tab);parkedProfiles.Clear();};
     }
     private static FontIcon Glyph(string icon,double size=18)=>new(){FontFamily=new FontFamily("Segoe MDL2 Assets"),FontSize=size,Glyph=icon switch{
         "back"=>"\uE72B","forward"=>"\uE72A","home"=>"\uE80F","reload"=>"\uE72C","menu"=>"\uE712","add"=>"\uE710","close"=>"\uE711","search"=>"\uE721","settings"=>"\uE713","extension"=>"\uEA86","bookmarks"=>"\uE734","history"=>"\uE81C","downloads"=>"\uE896","profile"=>"\uE77B","privacy"=>"\uE72E","sync"=>"\uE895","edit"=>"\uE70F","delete"=>"\uE74D","info"=>"\uE946","tabs"=>"\uE8A9","arrow"=>"\uE76C",_=>"\uE8A5"}};
@@ -391,7 +399,7 @@ internal sealed class BrowserWindow : Window
         return b;
     }
     private async Task Run(Func<Task> action) {
-        if(busy || closed || prompting)return;
+        if(busy || closed || prompting || appLocked)return;
         busy=true;
         try { await action(); }
         catch(Exception e) { status.Text=e.Message; }
@@ -482,6 +490,58 @@ internal sealed class BrowserWindow : Window
     }
 
     private bool startupComplete;
+    private void ShowAppLock(string error=""){
+        appLocked=true;
+        root.Visibility=Visibility.Collapsed;
+        if(unlockOverlay!=null)appSurface.Children.Remove(unlockOverlay);
+        var panel=new StackPanel{Spacing=12,Width=340,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
+        panel.Children.Add(Glyph("privacy",48));
+        panel.Children.Add(new TextBlock{Text="Mooncell is locked",FontSize=27,TextWrapping=TextWrapping.Wrap});
+        var password=new PasswordBox{Header="PIN or password",CornerRadius=new CornerRadius(16)};
+        var message=new TextBlock{Text=error,TextWrapping=TextWrapping.Wrap};
+        var unlock=new Button{Content="Unlock",HorizontalAlignment=HorizontalAlignment.Stretch,CornerRadius=new CornerRadius(18)};
+        panel.Children.Add(password);panel.Children.Add(message);panel.Children.Add(unlock);
+        unlockOverlay=new Border{Background=palette.Surface,Child=panel};
+        appSurface.Children.Add(unlockOverlay);Enter(panel);
+        async Task Attempt(){
+            if(!unlock.IsEnabled||string.IsNullOrEmpty(password.Password))return;
+            unlock.IsEnabled=false;var secret=password.Password;password.Password="";
+            try{
+                bool ok=await Task.Run(()=>Core.Call("app_lock_verify",("password",secret)).GetBoolean());
+                if(closed)return;
+                if(!ok){message.Text="Incorrect PIN or password";return;}
+                appLocked=false;
+                if(unlockOverlay!=null){appSurface.Children.Remove(unlockOverlay);unlockOverlay=null;}
+                root.Visibility=Visibility.Visible;
+                if(!startupComplete)await Run(Start);
+            }catch(Exception e){message.Text=e.Message;}
+            finally{unlock.IsEnabled=true;}
+        }
+        unlock.Click+=async(_,_)=>await Attempt();
+        password.KeyDown+=async(_,e)=>{if(e.Key==VirtualKey.Enter){e.Handled=true;await Attempt();}};
+        password.Loaded+=(_,_)=>password.Focus(FocusState.Programmatic);
+    }
+    private async Task AppLockSettings(){
+        var panel=Panel();
+        panel.Children.Add(new TextBlock{Text="Device-local access control. The PIN or password is not part of portable backups.",TextWrapping=TextWrapping.Wrap});
+        var current=new PasswordBox{Header="Current PIN or password"};
+        var password=new PasswordBox{Header="New PIN or password (6+ characters)"};
+        var confirm=new PasswordBox{Header="Confirm new PIN or password"};
+        if(appLockEnabled)panel.Children.Add(current);
+        panel.Children.Add(password);panel.Children.Add(confirm);
+        var d=Dialog("App lock",panel);d.PrimaryButtonText=appLockEnabled?"Change":"Enable";
+        if(appLockEnabled)d.SecondaryButtonText="Disable";
+        var result=await d.ShowAsync();
+        if(result==ContentDialogResult.None)return;
+        var old=current.Password;var next=password.Password;var repeat=confirm.Password;
+        current.Password=password.Password=confirm.Password="";
+        if(result==ContentDialogResult.Primary&&(next.Length<6||next!=repeat)){status.Text="Use at least 6 characters and matching confirmation.";return;}
+        bool disable=result==ContentDialogResult.Secondary;
+        if(appLockEnabled&&string.IsNullOrEmpty(old)){status.Text="Current PIN or password required.";return;}
+        bool ok=await Task.Run(()=>disable?Core.Call("app_lock_disable",("current",old)).GetBoolean():Core.Call("app_lock_set",("current",old),("password",next)).GetBoolean());
+        if(!ok){status.Text="Incorrect current PIN or password";return;}
+        appLockEnabled=!disable;status.Text=disable?"App lock disabled":"App lock enabled";
+    }
     private async Task Start() {
         StartupDiagnostics.Mark("Initialize data and Rust core");
         Directory.CreateDirectory(Core.Data);CleanupRetiredSync();
@@ -496,6 +556,7 @@ internal sealed class BrowserWindow : Window
         var workspace=Core.Call("workspace_selection");
         var owner=workspace.GetProperty("profile").GetInt64();
         if(owner>0&&profiles.Any(x=>x.GetProperty("id").GetInt64()==owner))profile=owner;
+        foreach(var item in profiles)Core.Call("downloads_recover",("profile",item.GetProperty("id").GetInt64()));
         await SwitchProfile(profile);
         if(Uri.TryCreate(startupUrl,UriKind.Absolute,out var u)&&(u.Scheme=="https"||u.Scheme=="http"))await RequestNewTab(u.ToString());
         status.Text="Ready";startupComplete=true;RefreshTabs();StartupDiagnostics.Mark("Browser ready");
@@ -520,9 +581,10 @@ internal sealed class BrowserWindow : Window
         foreach(var key in parkedProfiles.Keys.Where(key=>!existing.Contains(key)).ToArray()){
             foreach(var t in parkedProfiles[key])Dispose(t);parkedProfiles.Remove(key);
         }
-        liveDownloads.Clear();privateDownloads.Clear();
+        // Keep paused regular engine operations while their profile is parked.
+        privateDownloads.Clear();
         tabs.Clear();active=null;profile=id;ReadSettings();
-        Core.Call("downloads_recover",("profile",id));
+        if(!DirectDownloads.ActiveFor(id))Core.Call("downloads_recover",("profile",id));
         File.WriteAllText(Path.Combine(Core.Data,"profile.txt"),id.ToString());
         profileButton.Content=Core.Call("profiles").EnumerateArray().First(x=>x.GetProperty("id").GetInt64()==id).GetProperty("name").GetString();
         parkedProfiles.Remove(id,out var cached);
@@ -664,37 +726,68 @@ internal sealed class BrowserWindow : Window
         if(!t.Private){Core.Call("close_tab",("profile",profile),("id",t.Id));DeletePreview(profile,t.Id);}
         Dispose(t);tabs.Remove(t);
         if(active==t){active=null;if(tabs.Count==0)await AddTab(false);else await Select(tabs[^1]);}
-        if(!tabs.Any(x=>x.Private))privateDownloads.Clear();
+        if(!tabs.Any(x=>x.Private)){foreach(var id in privateDownloads.Keys.ToArray()){if(liveDownloads.Remove(id,out var operation))try{if(operation.State==CoreWebView2DownloadState.InProgress)operation.Cancel();}catch{}}privateDownloads.Clear();}
         RefreshTabs();
     }
     private Tab? lastAnimatedTab;
+    private sealed class StripCard{
+        public required WorkspaceTab Model;
+        public required Border Card;
+        public required Button Open, Close;
+        public required TextBlock ProfileLabel, TitleLabel;
+        public bool Selected;
+    }
+    private readonly Dictionary<(long,long),StripCard> stripCards=new();
+    private Button? stripAdd;
+    private bool stripRefreshQueued;
+    private void QueueTabRefresh(){
+        if(stripRefreshQueued||closed)return;stripRefreshQueued=true;
+        if(!DispatcherQueue.TryEnqueue(()=>{stripRefreshQueued=false;if(!closed)RefreshTabs();}))stripRefreshQueued=false;
+    }
+    private StripCard CreateStripCard(WorkspaceTab t){
+        var row=new Grid{ColumnSpacing=3,Width=156};row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        var labels=new StackPanel{Spacing=1};
+        var profileLabel=new TextBlock{FontSize=13,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis};
+        var titleLabel=new TextBlock{FontSize=11,Opacity=.82,TextTrimming=TextTrimming.CharacterEllipsis};
+        labels.Children.Add(profileLabel);labels.Children.Add(titleLabel);
+        StripCard? item=null;
+        var open=MakeButton("",()=>OpenWorkspaceTab(item!.Model));open.Content=labels;open.Padding=new Thickness(8,4,4,4);open.BorderThickness=new Thickness(0);open.HorizontalAlignment=HorizontalAlignment.Stretch;open.HorizontalContentAlignment=HorizontalAlignment.Left;
+        var close=IconButton("close","Close tab",()=>CloseWorkspaceTab(item!.Model));close.Width=30;close.MinHeight=30;close.Padding=new Thickness(3);close.BorderThickness=new Thickness(0);
+        row.Children.Add(open);Grid.SetColumn(close,1);row.Children.Add(close);
+        var card=new Border{Child=row,CornerRadius=new CornerRadius(16),Padding=new Thickness(3)};
+        item=new StripCard{Model=t,Card=card,Open=open,Close=close,ProfileLabel=profileLabel,TitleLabel=titleLabel};
+        return item;
+    }
     private void RefreshTabs() {
         var selectionChanged=lastAnimatedTab!=active;lastAnimatedTab=active;
-        tabStrip.Children.Clear();
-        if(allTabsButton!=null)Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(allTabsButton,"All tabs");
-        tabStrip.Children.Add(IconButton("add","New tab",AddTab));
+        if(stripAdd==null){stripAdd=IconButton("add","New tab",AddTab);tabStrip.Children.Add(stripAdd);}
         if(!startupComplete)return;
-        foreach(var t in WorkspaceTabs()) {
-            bool selected=t.Owner==profile&&active?.Id==t.Id;
-            var title=TabTitle(t);
-            var row=new Grid{ColumnSpacing=3,Width=156};row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-            var labels=new StackPanel{Spacing=1};
-            labels.Children.Add(new TextBlock{Text=t.Profile+(t.Private?" · Private":""),FontSize=13,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis});
-            labels.Children.Add(new TextBlock{Text=(t.Pinned?"★ ":"")+title,FontSize=11,Opacity=.82,TextTrimming=TextTrimming.CharacterEllipsis});
-            var b=MakeButton("",()=>OpenWorkspaceTab(t));b.Content=labels;b.Padding=new Thickness(8,4,4,4);b.BorderThickness=new Thickness(0);b.HorizontalAlignment=HorizontalAlignment.Stretch;b.HorizontalContentAlignment=HorizontalAlignment.Left;
-            var close=IconButton("close","Close "+t.Profile+" — "+title,()=>CloseWorkspaceTab(t));close.Width=30;close.MinHeight=30;close.Padding=new Thickness(3);close.BorderThickness=new Thickness(0);
-            row.Children.Add(b);Grid.SetColumn(close,1);row.Children.Add(close);
-            var card=new Border{Child=row,CornerRadius=new CornerRadius(16),BorderThickness=new Thickness(selected?1:0),Padding=new Thickness(3)};
-            if(!palette.HighContrast){card.Background=selected?palette.Selected:palette.Container;card.BorderBrush=palette.Primary;b.Background=card.Background;close.Background=card.Background;b.Foreground=selected?palette.OnSelected:palette.OnSurface;close.Foreground=b.Foreground;}
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(b,(selected?"Active tab, ":"Tab, ")+t.Profile+", "+title);
-            if(selectionChanged&&selected)Enter(card);
-            tabStrip.Children.Add(card);
+        var rows=WorkspaceTabs();
+        var keys=rows.Select(t=>(t.Owner,t.Id)).ToHashSet();
+        foreach(var key in stripCards.Keys.Where(k=>!keys.Contains(k)).ToArray()){tabStrip.Children.Remove(stripCards[key].Card);stripCards.Remove(key);}
+        int index=1;
+        foreach(var t in rows){
+            var key=(t.Owner,t.Id);
+            if(!stripCards.TryGetValue(key,out var item)){item=CreateStripCard(t);stripCards[key]=item;}
+            item.Model=t;var title=TabTitle(t);bool selected=t.Owner==profile&&active?.Id==t.Id;
+            item.ProfileLabel.Text=t.Profile+(t.Private?" · Private":"");item.TitleLabel.Text=(t.Pinned?"★ ":"")+title;
+            item.Card.BorderThickness=new Thickness(selected?1:0);
+            if(!palette.HighContrast){item.Card.Background=selected?palette.Selected:palette.Container;item.Card.BorderBrush=palette.Primary;item.Open.Background=item.Card.Background;item.Close.Background=item.Card.Background;item.Open.Foreground=selected?palette.OnSelected:palette.OnSurface;item.Close.Foreground=item.Open.Foreground;}
+            else{item.Card.ClearValue(Border.BackgroundProperty);item.Card.ClearValue(Border.BorderBrushProperty);item.Open.ClearValue(Control.BackgroundProperty);item.Close.ClearValue(Control.BackgroundProperty);item.Open.ClearValue(Control.ForegroundProperty);item.Close.ClearValue(Control.ForegroundProperty);}
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item.Open,(selected?"Active tab, ":"Tab, ")+t.Profile+", "+title);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item.Close,"Close "+t.Profile+" — "+title);
+            int previous=tabStrip.Children.IndexOf(item.Card);
+            bool animate=selectionChanged&&selected&&MotionEnabled;
+            if(animate)Enter(item.Card);else if(item.Selected&&!selected)item.Card.Transitions=null;
+            if(previous!=index||animate){if(previous>=0)tabStrip.Children.RemoveAt(previous);tabStrip.Children.Insert(index,item.Card);}
+            item.Selected=selected;index++;
         }
     }
     private async Task Select(Tab t,bool navigate=true) {
         if(environment==null)throw new InvalidOperationException("Browser runtime not initialized.");
+        if(active==t&&t.View?.CoreWebView2!=null)return;
         if(active!=t)await CapturePreview();
-        foreach(var other in tabs)if(other.View!=null)other.View.Visibility=Visibility.Collapsed;
+        foreach(var other in tabs)if(other!=t&&other.View!=null&&other.View.Visibility!=Visibility.Collapsed)other.View.Visibility=Visibility.Collapsed;
         active=t;progress.Visibility=Visibility.Collapsed;if(t.Private)CloseExtensionSide();t.LastActive=++clock;if(!t.Private)Core.Call("select_tab",("profile",profile),("id",t.Id));Title="Mooncell — "+profileButton.Content+(t.Private?" · Private":"");address.Text=t.Url=="about:blank"?"":t.Url;RefreshTabs();
         if(t.View!=null){if(t.View.CoreWebView2 is { } retained){ApplySettings(retained,t.Private);}t.View.Visibility=Visibility.Visible;UpdateStartPage();Evict();return;}
         webHost.Visibility=Visibility.Visible;startPage.Visibility=Visibility.Collapsed;
@@ -731,7 +824,7 @@ internal sealed class BrowserWindow : Window
             engine.PermissionRequested+=async(_,e)=>{if(owner!=profile){e.State=CoreWebView2PermissionState.Deny;return;}await Permission(t,e);};
             engine.DownloadStarting+=async(_,e)=>{if(owner!=profile){e.Cancel=true;return;}await Download(t,owner,e);};
             engine.NewWindowRequested+=async(_,e)=>{
-                e.Handled=true;if(owner!=profile||!e.IsUserInitiated||closed)return;
+                e.Handled=true;if(owner!=profile||!e.IsUserInitiated||closed||appLocked)return;
                 var deferral=e.GetDeferral();
                 try{var child=AllocateTab(t.Private,string.IsNullOrWhiteSpace(e.Uri)?"about:blank":e.Uri);await Select(child,false);e.NewWindow=child.View!.CoreWebView2;}
                 catch(Exception ex){status.Text=ex.Message;}
@@ -741,10 +834,10 @@ internal sealed class BrowserWindow : Window
                 if(closed||t.View!=v)return;
                 var next=engine.Source;t.PendingUrl=null;bool changed=next!=t.Url;if(changed){t.Title="";if(!t.Private)DeletePreview(owner,t.Id);}t.Url=next;
                 if(active==t){address.Text=next=="about:blank"?"":next;UpdateStartPage();}
-                Save(t,owner,changed);if(changed&&startupComplete)RefreshTabs();
+                Save(t,owner,changed);if(changed&&startupComplete)QueueTabRefresh();
             };
             engine.DocumentTitleChanged+=(_,_)=>{
-                if(closed||t.View!=v||t.Title==engine.DocumentTitle)return;t.Title=engine.DocumentTitle;Save(t,owner,false);if(startupComplete)RefreshTabs();
+                if(closed||t.View!=v||t.Title==engine.DocumentTitle)return;t.Title=engine.DocumentTitle;Save(t,owner,false);if(startupComplete)QueueTabRefresh();
             };
             engine.NavigationStarting+=(_,e)=>{if(!policies.TryGetValue(owner,out var policy)){e.Cancel=true;return;}if(active==t){status.Text="Loading…";progress.Visibility=Visibility.Visible;}if(policy.HttpsOnly&&e.Uri.StartsWith("http://",StringComparison.OrdinalIgnoreCase)){e.Cancel=true;engine.Navigate("https://"+e.Uri[7..]);}};
             engine.NavigationCompleted+=async(_,e)=>{if(e.IsSuccess&&policies.TryGetValue(owner,out var policy)&&policy.Advanced)await ApplyCosmetics(owner,engine);if(!closed&&t.View==v&&active==t){progress.Visibility=Visibility.Collapsed;status.Text=e.IsSuccess?(t.Url.StartsWith("https://")?"HTTPS connection":t.Url.StartsWith("http://")?"HTTP — not encrypted":"Ready"):"Navigation error: "+e.WebErrorStatus;if(e.IsSuccess)await CapturePreview();}};
@@ -851,6 +944,7 @@ internal sealed class BrowserWindow : Window
         AddSection(panel,"Manage",
             DialogRow("extension","Extensions","",Choose("Extensions"),regular),
             DialogRow("settings","Settings","",Choose("Settings")),
+            DialogRow("privacy","Lock now","",Choose("Lock now"),appLockEnabled),
             DialogRow("privacy","Backup & Restore","All profiles",Choose("Encrypted backup"),portable),
             DialogRow("sync","Remote backup","",Choose("Remote backup"),portable),
             DialogRow("privacy","Filter subscriptions","",Choose("Filter subscriptions")));
@@ -860,6 +954,7 @@ internal sealed class BrowserWindow : Window
         if(chosen=="Extensions")await Extensions();
         if(chosen=="Downloads")await Downloads();
         if(chosen=="Settings")await Settings();
+        if(chosen=="Lock now"&&appLockEnabled)ShowAppLock();
         if(chosen=="Filter subscriptions")await SubscriptionSettings();
         if(chosen=="Encrypted backup")await WorkspaceBackup();
         if(chosen=="Remote backup")await RemoteBackup();
@@ -959,9 +1054,12 @@ internal sealed class BrowserWindow : Window
         var panel=Panel();var dialog=Dialog("Extensions — current profile",Scroll(panel));
         var folders=ExtensionFolders();
         Func<Task>? operation=null;
-        AddSection(panel,"Extension stores",
-            DialogRow("extension","Chrome Web Store","Browse extensions; install in Chrome before importing",()=>{operation=()=>AddTab(false,"https://chromewebstore.google.com/");dialog.Hide();}),
-            DialogRow("downloads","Import from Chrome","Copy locally installed Chrome extensions into this profile",()=>{operation=()=>ImportChrome(p);dialog.Hide();}));
+        AddSection(panel,"Install extensions",
+            DialogRow("extension","Chrome Web Store","Browse listings in Mooncell",()=>{operation=()=>AddTab(false,ChromeExtensionImport.StoreHome);dialog.Hide();}),
+            DialogRow("extension","Install from Chrome Web Store","Guided installation using Google Chrome",()=>{operation=()=>ExtensionStoreGuide(p);dialog.Hide();}),
+            DialogRow("downloads","Import from Chrome","Choose an installed extension to copy to this profile",()=>{operation=()=>ImportChrome(p);dialog.Hide();}),
+            DialogRow("downloads","Install from ZIP","Unpacked extension ZIP from a trusted developer",()=>{operation=()=>InstallExtensionZip(p);dialog.Hide();}),
+            DialogRow("info","How extensions work","Compatibility, permissions and updating",()=>{operation=()=>ExtensionHelp();dialog.Hide();}));
         foreach(var ext in await p.GetBrowserExtensionsAsync()){
             panel.Children.Add(new TextBlock{Text=ext.Name,FontSize=16});
             var buttons=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8};
@@ -980,7 +1078,7 @@ internal sealed class BrowserWindow : Window
                 var sideButton=new Button{Content="Open side panel"};sideButton.Click+=(_,_)=>{operation=()=>ExtensionSide(ext.Id,ext.Name,sidePage);dialog.Hide();};panel.Children.Add(sideButton);
             }
         }
-        panel.Children.Add(new TextBlock{Text="Install unpacked Chromium extensions from a trusted local folder containing manifest.json. Keep the source folder. Popup pages open in a dedicated panel; declared side pages open alongside the current tab; options open in ordinary tabs. WebView2 does not expose true browser-action or active-tab popup context; extensions requiring those APIs may not work.",TextWrapping=TextWrapping.Wrap,MaxWidth=350});
+        panel.Children.Add(new TextBlock{Text="Extensions are installed only in the selected regular profile. Choose Add folder for an unpacked extension, or use the guided Chrome import above.",TextWrapping=TextWrapping.Wrap,MaxWidth=350});
         dialog.PrimaryButtonText="Add folder";
         var result=await dialog.ShowAsync();
         if(operation!=null){await operation();return;}
@@ -990,6 +1088,49 @@ internal sealed class BrowserWindow : Window
             var folder=await picker.PickSingleFolderAsync();
             if(folder!=null)await InstallFolder(p,folder.Path,false);
         }
+    }
+    private static TextBlock ExtensionText(string value)=>new(){Text=value,TextWrapping=TextWrapping.Wrap,MaxWidth=420};
+    private async Task ExtensionHelp(){
+        var panel=Panel();
+        panel.Children.Add(ExtensionText("1. Open Install from Chrome Web Store and choose Open in Chrome. Install the extension in Chrome using its normal permission prompt."));
+        panel.Children.Add(ExtensionText("2. Return to Mooncell > Extensions > Import from Chrome. Choose the extension and confirm the permissions."));
+        panel.Children.Add(ExtensionText("Alternatively, select Add folder (a folder containing manifest.json) or Install from ZIP (an unpacked archive from a trusted developer). CRX files are not accepted."));
+        panel.Children.Add(ExtensionText("Mooncell copies extension files into this profile's own storage. Chrome cookies, credentials and extension settings are not copied. Extensions without a stable manifest key may receive a different ID."));
+        panel.Children.Add(ExtensionText("WebView2 supports many Chromium extensions, but not every Chrome API. Direct store install, automatic store updates and native browser-action context are unavailable. Popup, options and side pages are opened by Mooncell where supported. Reimport an updated version and verify the old copy before removing it."));
+        panel.Children.Add(ExtensionText("Install only extensions you trust. Extensions may read or change websites and their data. Private browsing does not automatically enable extensions."));
+        await Dialog("Extension installation guide",Scroll(panel)).ShowAsync();
+    }
+    private static void OpenStoreInChrome(string input){
+        var address=ChromeExtensionImport.StoreUrl(input);
+        var candidates=new[]{Environment.SpecialFolder.LocalApplicationData,Environment.SpecialFolder.ProgramFiles,Environment.SpecialFolder.ProgramFilesX86}
+            .Select(folder=>Environment.GetFolderPath(folder)).Where(path=>!string.IsNullOrWhiteSpace(path)&&Path.IsPathRooted(path))
+            .Select(path=>Path.Combine(path,"Google","Chrome","Application","chrome.exe"));
+        var chrome=candidates.FirstOrDefault(File.Exists)??throw new InvalidOperationException("Google Chrome was not found in its standard installation locations. Open the Chrome Web Store manually in Chrome, then return to Import from Chrome.");
+        var launch=new System.Diagnostics.ProcessStartInfo{FileName=chrome,UseShellExecute=false};
+        launch.ArgumentList.Add(address);
+        using var process=System.Diagnostics.Process.Start(launch);
+    }
+    private async Task ExtensionStoreGuide(CoreWebView2Profile p){
+        var panel=Panel();var dialog=Dialog("Install from Chrome Web Store",Scroll(panel));
+        string initial=ChromeExtensionImport.StoreHome;
+        try{initial=ChromeExtensionImport.StoreUrl(active?.Url);}catch{}
+        var address=new TextBox{Header="Chrome Web Store link",Text=initial,TextWrapping=TextWrapping.Wrap};
+        panel.Children.Add(ExtensionText("Chrome's Add to Chrome button cannot install directly into WebView2. Use Chrome to install the official store extension, then import its files here."));
+        panel.Children.Add(address);
+        var launch=new Button{Content="Open in Chrome",HorizontalAlignment=HorizontalAlignment.Stretch};
+        var feedback=ExtensionText("");launch.Click+=(_,_)=>{try{OpenStoreInChrome(address.Text);feedback.Text="Install in Chrome, then return here and select Import installed extensions.";}catch(Exception error){feedback.Text=error.Message;}};
+        panel.Children.Add(launch);panel.Children.Add(feedback);
+        panel.Children.Add(ExtensionText("The import step does not transfer Chrome browsing data. You can choose which Mooncell profile receives the extension by opening that profile first."));
+        dialog.PrimaryButtonText="Import installed extensions";
+        if(await dialog.ShowAsync()==ContentDialogResult.Primary)await ImportChrome(p);
+    }
+    private async Task InstallExtensionZip(CoreWebView2Profile p){
+        var picker=new FileOpenPicker();picker.FileTypeFilter.Add(".zip");
+        WinRT.Interop.InitializeWithWindow.Initialize(picker,WinRT.Interop.WindowNative.GetWindowHandle(this));
+        var file=await picker.PickSingleFileAsync();if(file==null)return;
+        var rootPath=ManagedExtensionRoot;
+        var prepared=await Task.Run(()=>ChromeExtensionImport.ExtractZip(file.Path,rootPath));
+        await InstallFolder(p,prepared,false,true,file.Name);
     }
     private string ManagedExtensionRoot=>Path.Combine(Core.Data,"managed-extensions",profile.ToString());
     private void DeleteManagedExtension(string path){
@@ -1004,25 +1145,37 @@ internal sealed class BrowserWindow : Window
         var panel=Panel();var d=Dialog("Import from Chrome",Scroll(panel));ChromeExtensionImport.Candidate? choice=null;
         panel.Children.Add(new TextBlock{Text="Install the extension in Chrome first. Mooncell imports a local unpacked copy; it will not receive automatic Chrome store updates.",TextWrapping=TextWrapping.Wrap,MaxWidth=350});
         foreach(var entry in entries)panel.Children.Add(DialogRow("extension",entry.Name,entry.Profile+" · "+entry.Version,()=>{choice=entry;d.Hide();}));
-        if(entries.Count==0)panel.Children.Add(new TextBlock{Text="No locally installed Chrome extensions found.",TextWrapping=TextWrapping.Wrap});
+        if(entries.Count==0)panel.Children.Add(ExtensionText("No installed Chrome extensions found. Install the extension in desktop Chrome first, then reopen Import from Chrome. For a custom Chrome data location, select Add folder and choose its version folder containing manifest.json."));
         await d.ShowAsync();if(choice!=null)await InstallFolder(p,choice.Folder,true);
     }
-    private async Task InstallFolder(CoreWebView2Profile p,string folder,bool import){
-        using var manifest=ChromeExtensionImport.ReadManifest(folder);
-        var permissions=new List<string>();
-        foreach(var key in new[]{"permissions","host_permissions","optional_permissions","optional_host_permissions"})
-            if(manifest.RootElement.TryGetProperty(key,out var list)&&list.ValueKind==JsonValueKind.Array)permissions.AddRange(list.EnumerateArray().Select(x=>x.ToString()));
-        if(manifest.RootElement.TryGetProperty("content_scripts",out var scripts)&&scripts.ValueKind==JsonValueKind.Array)
-            foreach(var script in scripts.EnumerateArray())if(script.TryGetProperty("matches",out var matches)&&matches.ValueKind==JsonValueKind.Array)permissions.AddRange(matches.EnumerateArray().Select(x=>x.ToString()));
-        var confirm=Dialog("Install extension?",Scroll(new StackPanel{Children={new TextBlock{Text="Only install extensions you trust. They may read or modify browsing data. "+(import?"This is an unpacked imported copy, not a verified Chrome Store installation.":"Keep the source folder available.")+"\n"+folder+"\nPermissions and sites: "+string.Join(", ",permissions.Distinct()),TextWrapping=TextWrapping.Wrap,MaxWidth=350}}}));
-        confirm.PrimaryButtonText="Install";
-        if(await confirm.ShowAsync()!=ContentDialogResult.Primary)return;
-        string path=import?await Task.Run(()=>ChromeExtensionImport.Copy(folder,ManagedExtensionRoot)):folder;
-        CoreWebView2BrowserExtension installed;
-        try{installed=await p.AddBrowserExtensionAsync(path);}catch{if(import)DeleteManagedExtension(path);throw;}
-        RememberExtension(installed.Id,path);status.Text="Extension installed";
+    private async Task InstallFolder(CoreWebView2Profile p,string folder,bool import,bool prepared=false,string? sourceLabel=null){
+        // Copy first so the permission preview describes the exact bytes that will be installed.
+        var managedRoot=ManagedExtensionRoot;
+        string path=prepared?folder:await Task.Run(()=>ChromeExtensionImport.Copy(folder,managedRoot));
+        bool installedSuccessfully=false;
+        try{
+            using var manifest=ChromeExtensionImport.ReadManifest(path);
+            var permissions=new List<string>();
+            foreach(var key in new[]{"permissions","host_permissions","optional_permissions","optional_host_permissions"})
+                if(manifest.RootElement.TryGetProperty(key,out var list)&&list.ValueKind==JsonValueKind.Array)permissions.AddRange(list.EnumerateArray().Select(x=>x.ToString()));
+            if(manifest.RootElement.TryGetProperty("content_scripts",out var scripts)&&scripts.ValueKind==JsonValueKind.Array)
+                foreach(var script in scripts.EnumerateArray())if(script.TryGetProperty("matches",out var matches)&&matches.ValueKind==JsonValueKind.Array)permissions.AddRange(matches.EnumerateArray().Select(x=>x.ToString()));
+            string name=manifest.RootElement.GetProperty("name").GetString()??"Extension";
+            string version=manifest.RootElement.GetProperty("version").GetString()??"";
+            var details=Panel();details.Children.Add(ExtensionText(name+" · "+version+"\n\nOnly install extensions you trust. They may read or modify browsing data. "+(import?"This is an imported unpacked copy, not a verified Chrome Store installation.":"Mooncell will keep a local managed copy.")+"\n"+(sourceLabel??folder)+"\n\nDeclared permissions and sites: "+(permissions.Count==0?"None listed":string.Join(", ",permissions.Distinct()))+"\n\nWebView2 may not support every extension API."));
+            var confirm=Dialog("Install extension?",Scroll(details));
+            confirm.PrimaryButtonText="Install";
+            if(await confirm.ShowAsync()!=ContentDialogResult.Primary)return;
+            if(appLocked||active?.Private==true)throw new InvalidOperationException("Unlock Mooncell and select a regular tab before installing.");
+            var previous=ExtensionFolders();
+            var installed=await p.AddBrowserExtensionAsync(path);installedSuccessfully=true;
+            RememberExtension(installed.Id,path);
+            if(previous.TryGetValue(installed.Id,out var old)&&old!=path)DeleteManagedExtension(old);
+            status.Text="Installed "+installed.Name+" — open Extensions to manage it";
+        }finally{if(!installedSuccessfully)DeleteManagedExtension(path);}
     }
     private async Task DeleteProfile(long target){
+        if(DirectDownloads.ActiveFor(target))throw new InvalidOperationException("Finish or cancel this profile’s direct downloads first.");
         var rows=Core.Call("profiles").EnumerateArray().ToArray();
         long protectedId=rows.Min(x=>x.GetProperty("id").GetInt64());
         if(target==protectedId)throw new InvalidOperationException("Keep the default profile.");
@@ -1066,11 +1219,12 @@ internal sealed class BrowserWindow : Window
                 DialogRow("info","Performance","Maximum live tabs",Choose("performance")));
             AddSection(panel,"Privacy & data",
                 DialogRow("privacy","Privacy and security","Protection and custom rules",Choose("privacy")),
+                DialogRow("privacy","App lock",appLockEnabled?"Enabled":"Disabled",Choose("appLock")),
                 DialogRow("profile","Personal data","History, bookmarks and shortcuts",Choose("data"),regular),
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.16","Mooncell",()=>{},false));
+                DialogRow("info","Version 0.8.19","Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
             if(selected=="profiles"){await Profiles();return;}
@@ -1079,6 +1233,7 @@ internal sealed class BrowserWindow : Window
             if(selected=="default"){await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:defaultapps"));return;}
             if(selected=="data"){await DataSettings();return;}
             if(selected=="backup"){await BackupSettings();return;}
+            if(selected=="appLock"){await AppLockSettings();return;}
             await EditSettings(selected);
         }
     }
@@ -1245,6 +1400,7 @@ internal sealed class BrowserWindow : Window
         return (restored,failed);
     }
     private async Task WorkspaceBackup(){
+        if(DirectDownloads.Active)throw new InvalidOperationException("Wait for or pause direct downloads before backing up.");
         CheckProfileSwitch();
         var panel=Panel();
         panel.Children.Add(BackupText("Export all regular profiles into one encrypted file. Private browsing is never included."));
@@ -1294,7 +1450,7 @@ internal sealed class BrowserWindow : Window
         }finally{progress.Visibility=Visibility.Collapsed;}
     }
     private async Task Backup(){
-        if(tabs.Any(t=>t.Private)||liveDownloads.Values.Any(d=>d.State==CoreWebView2DownloadState.InProgress))throw new InvalidOperationException("Close private tabs and wait for downloads before transferring a profile.");
+        if(DirectDownloads.Active||tabs.Any(t=>t.Private)||liveDownloads.Values.Any(d=>d.State==CoreWebView2DownloadState.InProgress))throw new InvalidOperationException("Close private tabs and wait for downloads before transferring a profile.");
         var panel=Panel();panel.Children.Add(new TextBlock{Text="Encrypted backup contains bookmarks, page URLs and settings. It does not contain passwords, cookies, extensions or browsing history.",TextWrapping=TextWrapping.Wrap,MaxWidth=350});
         var pass=new PasswordBox{Header="Password (minimum 8 characters)"};panel.Children.Add(pass);
         var dialog=Dialog("Portable backup",panel);dialog.PrimaryButtonText="Export";dialog.SecondaryButtonText="Import / merge";
@@ -1315,7 +1471,7 @@ internal sealed class BrowserWindow : Window
         }
     }
     private async Task RemoteBackup(){
-        if(tabs.Any(t=>t.Private)||liveDownloads.Values.Any(d=>d.State==CoreWebView2DownloadState.InProgress))throw new InvalidOperationException("Close private tabs and wait for downloads before transferring a profile.");
+        if(DirectDownloads.Active||tabs.Any(t=>t.Private)||liveDownloads.Values.Any(d=>d.State==CoreWebView2DownloadState.InProgress))throw new InvalidOperationException("Close private tabs and wait for downloads before transferring a profile.");
         var panel=Panel();panel.Children.Add(new TextBlock{Text="Use your own HTTPS endpoint. Upload replaces its snapshot; download merges bookmarks, tabs and settings.",TextWrapping=TextWrapping.Wrap,MaxWidth=350});
         var endpoint=new TextBox{Header="HTTPS snapshot endpoint"};var token=new PasswordBox{Header="Worker token"};var pass=new PasswordBox{Header="Backup password"};
         panel.Children.Add(endpoint);panel.Children.Add(token);panel.Children.Add(pass);
@@ -1345,7 +1501,7 @@ internal sealed class BrowserWindow : Window
     }
     private async Task Permission(Tab t,CoreWebView2PermissionRequestedEventArgs e){
         e.State=CoreWebView2PermissionState.Deny;e.SavesInProfile=false;
-        if(active!=t||busy||prompting||closed)return;
+        if(active!=t||busy||prompting||closed||appLocked)return;
         var deferral=e.GetDeferral();prompting=true;
         try{var d=Dialog("Website permission",new TextBlock{Text=e.Uri+" requests "+e.PermissionKind+".",TextWrapping=TextWrapping.Wrap,MaxWidth=350});d.PrimaryButtonText="Allow once";d.CloseButtonText="Deny";
             if(await d.ShowAsync()==ContentDialogResult.Primary)e.State=CoreWebView2PermissionState.Allow;
@@ -1354,7 +1510,7 @@ internal sealed class BrowserWindow : Window
     }
     private async Task Download(Tab t,long owner,CoreWebView2DownloadStartingEventArgs e){
         e.Handled=true;
-        if(active!=t||busy||prompting||closed){e.Cancel=true;return;}
+        if(active!=t||prompting||closed||appLocked){e.Cancel=true;return;}
         var deferral=e.GetDeferral();prompting=true;
         try{
             var op=e.DownloadOperation;var name=Path.GetFileName(e.ResultFilePath);
@@ -1367,35 +1523,115 @@ internal sealed class BrowserWindow : Window
             long id=t.Private?nextPrivate--:Core.Call("download_add",("profile",owner),("name",name),("path",file.Path),("total",Total())).GetInt64();
             liveDownloads[id]=op;
             if(t.Private)privateDownloads[id]=(name,file.Path,op);
-            long last=0;
+            long last=0;var lastUpdate=System.Diagnostics.Stopwatch.StartNew();
             void Update(bool force){
-                if(!force&&op.BytesReceived-last<1024*1024)return;last=op.BytesReceived;
+                if(!force&&op.BytesReceived-last<1024*1024&&lastUpdate.ElapsedMilliseconds<750)return;last=op.BytesReceived;lastUpdate.Restart();
                 try{if(!t.Private)Core.Call("download_update",("profile",owner),("id",id),("status",op.State==CoreWebView2DownloadState.InProgress?"In progress":op.State.ToString()),("received",op.BytesReceived),("total",Total()));}
                 catch(Exception ex){status.Text=ex.Message;}
-                if(force){status.Text="Download: "+op.State;}
+                if(force){status.Text="Download: "+op.State;if(!t.Private&&op.State!=CoreWebView2DownloadState.InProgress&&!op.CanResume)liveDownloads.Remove(id);}
             }
             op.BytesReceivedChanged+=(_,_)=>Update(false);op.StateChanged+=(_,_)=>Update(true);
             status.Text="Downloading "+name;
         }catch(Exception ex){e.Cancel=true;status.Text=ex.Message;}
         finally{prompting=false;deferral.Complete();}
     }
+    private sealed record DownloadRow(long Id,string Name,string Path,string State,long Got,long Total,bool Resume);
+    private static string DownloadSize(long bytes){
+        double size=Math.Max(0,bytes);string[] units=["B","KB","MB","GB","TB"];int unit=0;
+        while(size>=1024&&unit<units.Length-1){size/=1024;unit++;}
+        return size.ToString(unit==0?"0":"0.0")+" "+units[unit];
+    }
     private async Task Downloads(){
-        var panel=Panel();var dialog=Dialog("Downloads",Scroll(panel));long? remove=null;Action? action=null;
-        void Row(long id,string name,string path,string state,long received){
-            panel.Children.Add(new TextBlock{Text=name,TextWrapping=TextWrapping.Wrap,FontSize=16});
-            panel.Children.Add(new TextBlock{Text=state+" · "+(received/1024)+" KB",Opacity=.7});
-            var row=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};
-            void ButtonFor(string text,Action callback){var b=new Button{Content=text};b.Click+=(_,_)=>{action=callback;dialog.Hide();};row.Children.Add(b);}
-            if(liveDownloads.TryGetValue(id,out var op)){
-                if(op.State==CoreWebView2DownloadState.InProgress){ButtonFor("Pause",op.Pause);ButtonFor("Cancel",op.Cancel);}
-                else if(op.CanResume)ButtonFor("Resume",op.Resume);
-            }
-            if(state=="Completed"&&File.Exists(path))ButtonFor("Show folder",()=>System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe"){Arguments="/select,\""+path+"\"",UseShellExecute=true}));
-            if(id>0&&state!="In progress"){var b=new Button{Content="Remove record"};b.Click+=(_,_)=>{remove=id;dialog.Hide();};row.Children.Add(b);}
-            panel.Children.Add(row);
+        long owner=profile;bool privateMode=active?.Private==true;
+        var panel=Panel();panel.MaxWidth=680;
+        var dialog=Dialog(privateMode?"Private downloads":"Downloads — "+profileButton.Content,Scroll(panel));
+        var headline=new TextBlock{FontSize=26,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold};
+        var counts=new TextBlock{Opacity=.8};var feedback=new TextBlock{TextWrapping=TextWrapping.Wrap,Opacity=.8};
+        var summary=new StackPanel{Spacing=6};summary.Children.Add(headline);summary.Children.Add(counts);
+        panel.Children.Add(new Border{Background=palette.Container,CornerRadius=new CornerRadius(24),Padding=new Thickness(14),Child=summary});
+        var link=new TextBox{PlaceholderText="Public HTTP(S) file URL",Visibility=privateMode?Visibility.Collapsed:Visibility.Visible};
+        var add=new Button{Content="Add to queue",Visibility=privateMode?Visibility.Collapsed:Visibility.Visible};
+        if(!privateMode){
+            panel.Children.Add(link);panel.Children.Add(add);
+            panel.Children.Add(new TextBlock{Text="Public links use up to four validated range connections. Website downloads keep their own WebView2 authentication.",TextWrapping=TextWrapping.Wrap,Opacity=.75});
         }
-        if(active?.Private==true){foreach(var (id,r) in privateDownloads)Row(id,r.Name,r.Path,r.Operation.State.ToString(),r.Operation.BytesReceived);}
-        else foreach(var r in Core.Call("downloads",("profile",profile)).EnumerateArray())Row(r.GetProperty("id").GetInt64(),r.GetProperty("name").GetString()!,r.GetProperty("path").GetString()!,r.GetProperty("status").GetString()!,r.GetProperty("received").GetInt64());
-        await dialog.ShowAsync();action?.Invoke();if(remove.HasValue){liveDownloads.Remove(remove.Value);Core.Call("download_remove",("profile",profile),("id",remove.Value));}
+        var toolbar=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8};
+        var pauseAll=new Button{Content="Pause resumable"};var resumeAll=new Button{Content="Resume all"};
+        toolbar.Children.Add(pauseAll);toolbar.Children.Add(resumeAll);panel.Children.Add(toolbar);
+        var search=new TextBox{PlaceholderText="Find downloads"};panel.Children.Add(search);
+        var filters=new ComboBox{HorizontalAlignment=HorizontalAlignment.Stretch};
+        foreach(var f in new[]{"All","Active","Paused","Completed","Failed"})filters.Items.Add(f);filters.SelectedIndex=0;panel.Children.Add(filters);
+        panel.Children.Add(feedback);var list=new StackPanel{Spacing=8};panel.Children.Add(list);
+        var previous=new Dictionary<long,long>();var tracked=new Dictionary<long,(TextBlock Detail,ProgressBar Bar)>();
+        var timestamp=System.Diagnostics.Stopwatch.StartNew();var signature="";
+        var rows=new List<DownloadRow>();
+        bool ActiveRow(DownloadRow r)=>r.State is "In progress" or "Queued";
+        bool Pausable(DownloadRow r)=>r.State=="In progress"&&(liveDownloads.TryGetValue(r.Id,out var native)&&native.State==CoreWebView2DownloadState.InProgress||DirectDownloads.Contains(r.Id)&&r.Resume);
+        bool Resumable(DownloadRow r)=>!ActiveRow(r)&&(liveDownloads.TryGetValue(r.Id,out var native)&&native.CanResume||r.Resume&&!DirectDownloads.Contains(r.Id));
+        void Resume(DownloadRow r){if(liveDownloads.TryGetValue(r.Id,out var native)&&native.CanResume)native.Resume();else DirectDownloads.Resume(owner,r.Id);}
+        void Pause(DownloadRow r){if(liveDownloads.TryGetValue(r.Id,out var native))native.Pause();else DirectDownloads.Stop(r.Id,false);}
+        void Cancel(DownloadRow r){if(liveDownloads.TryGetValue(r.Id,out var native))native.Cancel();else DirectDownloads.Stop(r.Id,true);}
+        void Safe(Action action){try{action();feedback.Text="";}catch(Exception error){feedback.Text=error.Message;}}
+        List<DownloadRow> Read(){
+            if(privateMode)return privateDownloads.Select(kv=>new DownloadRow(kv.Key,kv.Value.Name,kv.Value.Path,kv.Value.Operation.State==CoreWebView2DownloadState.InProgress?"In progress":kv.Value.Operation.State.ToString(),kv.Value.Operation.BytesReceived,Math.Max(0,Convert.ToInt64(kv.Value.Operation.TotalBytesToReceive)),kv.Value.Operation.CanResume)).ToList();
+            return Core.Call("downloads",("profile",owner)).EnumerateArray().Select(r=>{
+                long id=r.GetProperty("id").GetInt64();string state=r.GetProperty("status").GetString()!;
+                long got=r.GetProperty("received").GetInt64(),total=r.GetProperty("total").GetInt64();bool resumable=r.GetProperty("can_resume").GetBoolean();
+                if(liveDownloads.TryGetValue(id,out var op)){state=op.State==CoreWebView2DownloadState.InProgress?"In progress":op.State.ToString();got=op.BytesReceived;total=Math.Max(0,Convert.ToInt64(op.TotalBytesToReceive));resumable=op.CanResume;}
+                return new DownloadRow(id,r.GetProperty("name").GetString()!,r.GetProperty("path").GetString()!,state,got,total,resumable);
+            }).ToList();
+        }
+        void Refresh(){
+            rows=Read();
+            var elapsed=Math.Max(.01,timestamp.Elapsed.TotalSeconds);timestamp.Restart();long aggregate=0;
+            var rates=new Dictionary<long,long>();
+            foreach(var r in rows){var speed=r.State=="In progress"&&previous.TryGetValue(r.Id,out var old)?(long)(Math.Max(0,r.Got-old)/elapsed):0L;rates[r.Id]=speed;aggregate+=speed;previous[r.Id]=r.Got;}
+            foreach(var id in previous.Keys.Where(id=>!rows.Any(r=>r.Id==id)).ToArray())previous.Remove(id);
+            headline.Text=DownloadSize(aggregate)+"/s";counts.Text=$"{rows.Count(r=>r.State=="In progress")} active · {rows.Count(r=>r.State=="Queued")} queued · {rows.Count(r=>r.State=="Completed")} completed";
+            pauseAll.IsEnabled=rows.Any(Pausable);resumeAll.IsEnabled=rows.Any(Resumable);
+            string category=filters.SelectedItem?.ToString()??"All";
+            var shown=rows.Where(r=>r.Name.Contains(search.Text,StringComparison.OrdinalIgnoreCase)&&(category switch{
+                "Active"=>ActiveRow(r),"Paused"=>r.State is "Paused" or "Interrupted","Completed"=>r.State.StartsWith("Completed",StringComparison.Ordinal),
+                "Failed"=>r.State is "Failed" or "Cancelled",_=>true})).ToList();
+            var next=string.Join("|",shown.Select(r=>$"{r.Id}:{r.State}:{r.Name}:{r.Path}:{r.Resume}:{Pausable(r)}:{Resumable(r)}"));
+            if(next!=signature||list.Children.Count==0){
+                signature=next;list.Children.Clear();tracked.Clear();
+                if(shown.Count==0)list.Children.Add(new TextBlock{Text="No matching downloads"});
+                foreach(var r in shown){
+                    var content=new StackPanel{Spacing=6};
+                    content.Children.Add(new TextBlock{Text=r.Name,FontSize=16,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap});
+                    var detail=new TextBlock{TextWrapping=TextWrapping.Wrap,Opacity=.8};content.Children.Add(detail);
+                    var bar=new ProgressBar{Maximum=100,Height=5};content.Children.Add(bar);tracked[r.Id]=(detail,bar);
+                    var buttons=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};
+                    void ButtonFor(string label,Action action){
+                        var b=new Button{Content=label};b.Click+=(_,_)=>{Safe(action);Safe(Refresh);};buttons.Children.Add(b);
+                    }
+                    if(Pausable(r))ButtonFor("Pause",()=>Pause(r));
+                    if(ActiveRow(r))ButtonFor("Cancel",()=>Cancel(r));
+                    if(Resumable(r))ButtonFor("Resume",()=>Resume(r));
+                    if(r.State=="Completed"&&File.Exists(r.Path)){
+                        ButtonFor("Open",()=>System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(r.Path){UseShellExecute=true}));
+                        ButtonFor("Folder",()=>{var start=new System.Diagnostics.ProcessStartInfo("explorer.exe"){UseShellExecute=false};start.ArgumentList.Add("/select,"+r.Path);System.Diagnostics.Process.Start(start);});
+                    }
+                    if(!privateMode&&!ActiveRow(r))ButtonFor("Remove record",()=>{if(DirectDownloads.Contains(r.Id))return;liveDownloads.Remove(r.Id);DirectDownloads.Remove(owner,r.Id);});
+                    content.Children.Add(buttons);list.Children.Add(new Border{Background=palette.Container,CornerRadius=new CornerRadius(20),Padding=new Thickness(12),Child=content});
+                }
+            }
+            foreach(var r in shown){
+                if(!tracked.TryGetValue(r.Id,out var controls))continue;
+                var rate=rates[r.Id];double progress=r.Total>0?Math.Clamp(100d*r.Got/r.Total,0,100):0;
+                string eta=rate>0&&r.Total>r.Got?$" · {(r.Total-r.Got)/rate/60}m {(r.Total-r.Got)/rate%60}s left":"";
+                controls.Detail.Text=r.State+" · "+DownloadSize(r.Got)+(r.Total>0?" / "+DownloadSize(r.Total)+$" · {progress:F0}%":"")+(r.State=="In progress"?" · "+DownloadSize(rate)+"/s"+eta:"");
+                controls.Bar.Visibility=r.Total>0||r.State=="In progress"?Visibility.Visible:Visibility.Collapsed;
+                controls.Bar.IsIndeterminate=r.Total<=0&&r.State=="In progress";controls.Bar.Value=progress;
+            }
+        }
+        add.Click+=(_,_)=>{Safe(()=>{if(Setting("https_only")=="true"&&!link.Text.Trim().StartsWith("https://",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("HTTPS-only navigation is enabled.");DirectDownloads.Start(owner,link.Text);link.Text="";});Safe(Refresh);};
+        pauseAll.Click+=(_,_)=>{Safe(()=>{foreach(var r in rows.Where(Pausable))Pause(r);});Safe(Refresh);};
+        resumeAll.Click+=(_,_)=>{Safe(()=>{foreach(var r in rows.Where(Resumable))Resume(r);});Safe(Refresh);};
+        search.TextChanged+=(_,_)=>Safe(Refresh);filters.SelectionChanged+=(_,_)=>Safe(Refresh);
+        var timer=new Microsoft.UI.Xaml.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(900)};
+        timer.Tick+=(_,_)=>Safe(Refresh);
+        Safe(Refresh);timer.Start();try{await dialog.ShowAsync();}finally{timer.Stop();}
     }
 }

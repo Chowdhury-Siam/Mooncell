@@ -1,6 +1,5 @@
 package com.mooncell
 
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -10,8 +9,9 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -74,6 +74,7 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
     "forward"->Icons.Default.ArrowForward
     "reload"->Icons.Default.Refresh
     "menu"->Icons.Default.MoreVert
+    "reorder"->Icons.Default.List
     "search"->Icons.Default.Search
     "add"->Icons.Default.Add
     "close"->Icons.Default.Close
@@ -119,11 +120,12 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
     }
 }
 
-@Composable internal fun ChromeRow(title:String,subtitle:String="",icon:String,enabled:Boolean=true,onClick:()->Unit){
+@OptIn(ExperimentalFoundationApi::class)
+@Composable internal fun ChromeRow(title:String,subtitle:String="",icon:String,enabled:Boolean=true,onLongClick:(()->Unit)?=null,onClick:()->Unit){
     val interaction=remember{MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if(pressed)0.985f else 1f,spring(stiffness=Spring.StiffnessHigh),label="row press")
-    Row(Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale}.clickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onClick=onClick).padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)){
+    Row(Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale}.then(if(onLongClick==null)Modifier.clickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onClick=onClick) else Modifier.combinedClickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onLongClickLabel="Profile options",onLongClick=onLongClick,onClick=onClick)).padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)){
         Surface(shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.secondaryContainer){
             Box(Modifier.size(39.dp),contentAlignment=Alignment.Center){Icon(chromeIcon(icon),null,Modifier.size(21.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)}
         }
@@ -157,13 +159,5 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
             }
         }
         Text(title,style=MaterialTheme.typography.labelMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
-    }
-}
-
-@Composable internal fun TabCount(count:Int,onClick:()->Unit){
-    IconButton(onClick=onClick){
-        Box(Modifier.size(26.dp).border(1.5.dp,MaterialTheme.colorScheme.onSurface,RoundedCornerShape(8.dp)),contentAlignment=Alignment.Center){
-            Crossfade(targetState=count.coerceAtMost(999),animationSpec=tween(140),label="tab count"){value->Text(value.toString(),style=MaterialTheme.typography.labelSmall,fontWeight=FontWeight.Bold)}
-        }
     }
 }

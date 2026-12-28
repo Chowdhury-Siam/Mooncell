@@ -19,12 +19,17 @@ import java.util.concurrent.atomic.AtomicLong
 object Downloads {
     private val worker=Executors.newFixedThreadPool(2)
     private val jobs=ConcurrentHashMap<Long,AtomicInteger>()
+    private val running=ConcurrentHashMap.newKeySet<Long>()
+    fun isRunning(id:Long)=running.contains(id)
+    fun queuedCount()=jobs.size-running.size
+    fun pauseProfile(ids:Collection<Long>){ids.forEach{pause(it)}}
+    fun cancelProfile(ids:Collection<Long>){ids.forEach{cancel(it)}}
     private val privateId=AtomicLong(-1)
     private val privateRecords=ConcurrentHashMap<Long,JSONObject>()
     fun active()=jobs.isNotEmpty()
     fun count()=jobs.size
     fun cancel(id:Long){jobs[id]?.set(2)}
-    fun pause(id:Long){jobs[id]?.compareAndSet(0,1)}
+    fun pause(id:Long){if(running.contains(id))jobs[id]?.compareAndSet(0,1)}
     fun pauseAll(){jobs.values.forEach{it.compareAndSet(0,1)}}
     private fun service(activity:MainActivity){
         runCatching{ContextCompat.startForegroundService(activity,Intent(activity,DownloadService::class.java))}
@@ -32,7 +37,19 @@ object Downloads {
             .onFailure{activity.toast("Background service unavailable; keep the browser open")}
     }
     private fun clearResume(profile:Long,id:Long){NativeCore.call("download_resume_clear","profile" to profile,"id" to id)}
-    fun clearPrivate(){privateRecords.clear()}
+    private val privateEpoch=AtomicLong(0)
+    private val privateStartup=java.util.concurrent.atomic.AtomicBoolean(false)
+    private fun privateRoot(activity:MainActivity)=File(activity.filesDir,"downloads/private-sessions")
+    fun cleanupPrivateStartup(activity:MainActivity){if(privateStartup.compareAndSet(false,true))privateRoot(activity).deleteRecursively()}
+    fun clearPrivate(activity:MainActivity){
+        val epoch=synchronized(privateRecords){
+            val old=privateEpoch.getAndIncrement()
+            jobs.forEach{(id,flag)->if(id<0)flag.set(2)}
+            privateRecords.clear()
+            old
+        }
+        File(privateRoot(activity),epoch.toString()).deleteRecursively()
+    }
     fun list(profile:Long, privateMode:Boolean):List<JSONObject> =
         if(privateMode) privateRecords.values.sortedBy{it.optLong("id")} else NativeCore.list("downloads","profile" to profile)
     private fun fileName(url:String,disposition:String?,mime:String?)=URLUtil.guessFileName(url,disposition,mime)
@@ -70,24 +87,28 @@ object Downloads {
     }
 
     fun startUrl(activity:MainActivity,profile:Long,privateMode:Boolean,url:String,agent:String?,disposition:String?,mime:String?,cookies:(String)->String?,finished:()->Unit){
-        var partial:File?=null
+        var partial:File?=null;var registered:Long?=null
         try{
-            val folder=File(activity.filesDir,"downloads/profile-$profile").apply{mkdirs()}
+            val address=URL(url);require(address.protocol in listOf("http","https")&&address.userInfo==null&&address.host.isNotBlank()){ "Enter a public HTTP(S) file URL" }
+            val epoch=privateEpoch.get()
+            val folder=(if(privateMode)File(privateRoot(activity),epoch.toString()) else File(activity.filesDir,"downloads/profile-$profile")).apply{mkdirs()}
             val file=File.createTempFile("download-", ".part", folder);partial=file
             var name=fileName(url,disposition,mime)
             var target=File(folder,"${file.nameWithoutExtension}-$name")
             val id=if(privateMode)privateId.getAndDecrement() else (NativeCore.call("download_add","profile" to profile,"name" to name,"path" to target.absolutePath,"total" to 0L) as Number).toLong()
-            val flag=AtomicInteger(0);jobs[id]=flag
+            val flag=AtomicInteger(0);jobs[id]=flag;registered=id
             var expected=0L
             fun update(state:String,received:Long){
-                if(privateMode)privateRecords[id]=JSONObject().put("id",id).put("name",name).put("path",target.absolutePath).put("status",state).put("received",received).put("total",expected)
+                if(privateMode){synchronized(privateRecords){if(epoch!=privateEpoch.get())return;privateRecords[id]=JSONObject().put("id",id).put("name",name).put("path",target.absolutePath).put("status",state).put("received",received).put("total",expected)}}
                 else NativeCore.call("download_update","profile" to profile,"id" to id,"status" to state,"received" to received,"total" to expected)
             }
-            if(privateMode)update("In progress",0)
+            update("Queued",0)
             service(activity)
             worker.execute{
                 var connection:HttpURLConnection?=null;var received=0L;var canResume=false
                 try{
+                    if(flag.get()!=0){file.delete();update(if(flag.get()==2)"Cancelled" else "Interrupted",0);return@execute}
+                    running.add(id);update("In progress",0)
                     val opened=openDownload(url,agent,cookies){flag.get()!=0}
                     val c=opened.connection;connection=c
                     name=fileName(c.url.toString(),c.getHeaderField("Content-Disposition")?:disposition,c.contentType?:mime)
@@ -100,7 +121,20 @@ object Downloads {
                         canResume=runCatching{NativeCore.call("download_resume_set","profile" to profile,"id" to id,"url" to c.url.toString(),"etag" to validator!!,"partial" to file.absolutePath);true}.getOrDefault(false)
                     }
                     update("In progress",0)
-                    c.inputStream.use{input->file.outputStream().use{output->
+                    var accelerated=false
+                    if(canResume&&RangeTransfer.eligible(expected)&&flag.get()==0){
+                        try{
+                            file.outputStream().use{output->
+                                RangeTransfer.download(c.url,validator!!,expected,0,output,{flag.get()!=0}){position->received=position;update("In progress",received)}
+                            }
+                            accelerated=received==expected||flag.get()!=0
+                        }catch(e:Exception){
+                            // A rejected initial batch falls back to the original full response.
+                            // Preserve any validated contiguous prefix for resume instead of appending unverified bytes.
+                            if(received>0)throw e
+                        }
+                    }
+                    if(!accelerated&&flag.get()==0)c.inputStream.use{input->file.outputStream().use{output->
                         val buffer=ByteArray(64*1024);var last=0L;var lastAt=android.os.SystemClock.elapsedRealtime()
                         while(flag.get()==0){
                             val n=input.read(buffer);if(n<0)break
@@ -123,10 +157,10 @@ object Downloads {
                     runCatching{update(if(flag.get()==2)"Cancelled" else if(canResume)"Paused" else "Failed",received)}
                     if(flag.get()==0)activity.runOnUiThread{activity.toast(e.message?:"Download failed")}
                 }finally{
-                    connection?.disconnect();jobs.remove(id);activity.runOnUiThread{finished()}
+                    connection?.disconnect();if(privateMode&&epoch!=privateEpoch.get()){file.delete();target.delete();privateRecords.remove(id);folder.deleteRecursively()};running.remove(id);jobs.remove(id);activity.runOnUiThread{finished()}
                 }
             }
-        }catch(e:Exception){partial?.delete();activity.toast(e.message?:"Cannot start download")}
+        }catch(e:Exception){partial?.delete();registered?.let{id->jobs.remove(id);running.remove(id);if(!privateMode)runCatching{NativeCore.call("download_update","profile" to profile,"id" to id,"status" to "Failed","received" to 0L,"total" to 0L)}};activity.toast(e.message?:"Cannot start download")}
     }
     // Anonymous HTTPS range requests only. Never append without the original strong validator.
     fun resume(activity:MainActivity,profile:Long,id:Long,finished:()->Unit){
@@ -138,12 +172,14 @@ object Downloads {
         val total=info.getLong("total");val offset=partial.length();require(offset in 0..total)
         val etag=info.getString("etag");val url=URL(info.getString("url"));require(url.protocol=="https"&&url.userInfo==null)
         val flag=AtomicInteger(0);if(jobs.putIfAbsent(id,flag)!=null)return
+        try{NativeCore.call("download_update","profile" to profile,"id" to id,"status" to "Queued","received" to offset,"total" to total)}catch(e:Exception){jobs.remove(id);throw e}
         service(activity)
         worker.execute{
             var received=offset;var connection:HttpURLConnection?=null
             fun update(state:String){NativeCore.call("download_update","profile" to profile,"id" to id,"status" to state,"received" to received,"total" to total)}
             try{
-                update("In progress")
+                if(flag.get()!=0){if(flag.get()==2){partial.delete();clearResume(profile,id);update("Cancelled")}else update("Paused");return@execute}
+                running.add(id);update("In progress")
                 if(offset<total){
                     val c=(url.openConnection() as HttpURLConnection).apply{
                         instanceFollowRedirects=false;connectTimeout=15000;readTimeout=15000
@@ -153,15 +189,15 @@ object Downloads {
                         c.getHeaderField("Content-Range")=="bytes $offset-${total-1}/$total"&&
                         (c.getHeaderField("Content-Encoding")==null||c.getHeaderField("Content-Encoding").equals("identity",true))){"Server cannot safely resume; restart from website"}
                     c.inputStream.use{input->FileOutputStream(partial,true).use{output->
-                        val buffer=ByteArray(64*1024);var last=received
-                        while(flag.get()==0&&received<total){val n=input.read(buffer,0,minOf(buffer.size.toLong(),total-received).toInt());if(n<0)break;output.write(buffer,0,n);received+=n;if(received-last>=1024*1024){update("In progress");last=received}}
+                        val buffer=ByteArray(64*1024);var last=received;var lastAt=android.os.SystemClock.elapsedRealtime()
+                        while(flag.get()==0&&received<total){val n=input.read(buffer,0,minOf(buffer.size.toLong(),total-received).toInt());if(n<0)break;output.write(buffer,0,n);received+=n;val now=android.os.SystemClock.elapsedRealtime();if(received-last>=1024*1024||now-lastAt>=750){update("In progress");last=received;lastAt=now}}
                     }}
                 }
                 if(flag.get()==2){partial.delete();clearResume(profile,id);update("Cancelled")}
                 else if(flag.get()==0&&received==total&&partial.renameTo(target)){clearResume(profile,id);update("Completed")}
                 else update("Paused")
             }catch(e:Exception){runCatching{if(flag.get()==2){partial.delete();clearResume(profile,id);update("Cancelled")}else update("Paused")};activity.runOnUiThread{activity.toast(e.message?:"Resume failed")}}
-            finally{connection?.disconnect();jobs.remove(id);activity.runOnUiThread{finished()}}
+            finally{connection?.disconnect();running.remove(id);jobs.remove(id);activity.runOnUiThread{finished()}}
         }
     }
     fun remove(activity:MainActivity,profile:Long,id:Long){

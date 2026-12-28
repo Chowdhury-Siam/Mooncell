@@ -2,14 +2,53 @@
 
 Push the source to GitHub. GitHub Actions downloads dependencies and builds the Android ARM64 APK and Windows x64 app. The Windows Inno Setup installer registers browser capabilities but does not change the user's chosen default browser. Optional Windows signing does not install or use a certificate on your local computer.
 
-## Optional Android signing
-Set these repository Actions secrets to generate a signed release APK in addition to the debug APK:
-- ANDROID_KEYSTORE_BASE64: base64 of your own JKS/PKCS12 file, with no extra text
-- ANDROID_KEYSTORE_PASSWORD
-- ANDROID_KEY_ALIAS
-- ANDROID_KEY_PASSWORD
+## Permanent Android signing (required for public releases)
 
-Keep the original keystore and passwords backed up securely. A release signed with a different key cannot update the existing debug-signed app in place.
+Android requires the installed app and its update to have compatible signing identities. GitHub-hosted runners can generate a different debug key on each run, so debug APKs must not be distributed as updates. Mooncell now publishes only an Android release APK verified against an owner-pinned signing certificate SHA-256 fingerprint. Debug APKs remain available in Actions for testing only.
+
+### First recover the original key, if possible
+
+If you have the private keystore that signed your existing installation, use that same keystore, alias and passwords. You can compare the public certificate digest of the exact APK you originally installed using Android SDK Build Tools:
+
+`apksigner verify --print-certs original.apk`
+
+The APK contains the certificate, not the private signing key. A different keystore cannot update an app signed by an unavailable original key. Before uninstalling, export and validate a password-protected complete backup from the currently installed Mooncell. Retain the backup outside its app-private storage. Reinstall the new permanently signed APK once, then restore. Some website sessions and device-bound data cannot be restored; see BACKUP.md. Do not use a signature-check bypass.
+
+### One-time setup on Windows
+
+Run from the extracted source folder with PowerShell 7, a JDK (keytool on PATH), and GitHub CLI (gh auth login). The script reads any existing certificate pin and refuses to replace it with a different key.
+
+For a new signing identity only:
+```powershell
+pwsh -File scripts/setup-android-signing.ps1 -Create
+```
+
+For an existing key, including an original debug key if it is recoverable:
+```powershell
+pwsh -File scripts/setup-android-signing.ps1 -Keystore "C:\path\original.keystore" -Alias androiddebugkey
+```
+
+Use your actual alias. Supply -SeparateKeyPassword if the key password differs from the store password. To configure the default new key again, rerun without -Create. Keep the keystore and passwords backed up securely; do not send them in chat or commit them. The script stores a newly created keystore in your home directory outside the repository by default.
+
+### Manual setup
+
+Alternatively, generate a private PKCS12 or JKS keystore locally with Java keytool (or use your original key). Add these repository **Settings → Secrets and variables → Actions → Secrets**:
+
+- ANDROID_KEYSTORE_BASE64: base64 of your keystore, with no extra text
+- ANDROID_KEYSTORE_PASSWORD: the store password
+- ANDROID_KEY_ALIAS: the signing alias
+- ANDROID_KEY_PASSWORD: the private key password
+
+Under **Variables**, add ANDROID_SIGNING_CERT_SHA256 with the SHA-256 digest of the signing certificate shown by `keytool -list -v -keystore your-key.p12 -alias mooncell`. Colon-delimited and plain hexadecimal digests both work.
+
+For example, PowerShell can copy the keystore base64 directly to your clipboard without printing it:
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\your-key.p12")) | Set-Clipboard
+```
+
+Clear the clipboard after entering the secret. Do not copy the private key into the repository. The CI verifies the signed APK using apksigner and refuses publication if the certificate does not match. It includes a public signing-sha256 text file in each release. If the signing configuration is absent or incomplete, the new stable release is blocked with instructions (the separate Windows and Android debug build artifacts may still be available).
+
+Install the **Mooncell-Android-arm64-release.apk** from GitHub Releases, not the debug workflow artifact. Keep using the same signing key for future releases.
 
 ## Windows setup and startup
 
@@ -23,7 +62,7 @@ CI installs the generated installer in a temporary location and checks the actua
 - WINDOWS_PFX_BASE64: base64 of your own Authenticode signing PFX
 - WINDOWS_PFX_PASSWORD
 
-Signing requires a valid certificate compatible with SignTool file-based signing. Certain hardware-protected certificates need a different workflow. If no secrets are configured, CI uploads unsigned Windows binaries/installer and the debug Android APK; Windows may warn about unsigned packages.
+Signing requires a valid certificate compatible with SignTool file-based signing. Certain hardware-protected certificates need a different workflow. If no Windows signing secrets are configured, CI uploads unsigned Windows binaries/installer; Windows may warn about unsigned packages.
 
 ## Automatic stable releases
 
@@ -31,4 +70,4 @@ Push to `main` or manually run **Build Mooncell** on `main`. Once the core, Andr
 
 Published releases are never modified or replaced. Further commits with the same version still build artifacts but skip publishing. Increase the application version for the next stable release. A tag pointing at a different commit or a mismatched version is rejected rather than overwritten. Pull requests and other branches cannot publish. The repository must allow its Actions token to create releases and tags.
 
-Without signing secrets, the Android asset is a debug-signed APK and Windows binaries are unsigned; a stable GitHub release classification does not certify runtime quality or code-signing status.
+The verified permanently signed Android APK is mandatory for stable publication. Windows signing remains optional; stable classification does not certify runtime quality.

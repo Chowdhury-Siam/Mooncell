@@ -100,3 +100,18 @@ The external profile test now asserts that creating and switching between native
 - Test HTTP, authenticated links and redirects; website downloads use only their owner's cookies, with no multiconnection requests for authenticated/private transfers. Explicit download files remain untouched on record removal. Profile-scoped direct jobs can coexist independently on Windows; native WebView2 transfer/profile switching remains engine-constrained.
 - Download histories, completed files and regular tabs remain after restart. Queued transfers that had not started become interrupted; no private session history is added to the database. Verify private download scratch data is cleaned on Android after a force stop.
 - CI range-planner tests cover bounded batches, offsets and the final byte. Native end-to-end transfer, throughput, integrity and device behavior require the platform runners.
+
+
+## v0.8.20 address editor
+
+- Android: tap a nonempty address once; verify full selection, typing/pasting replaces it, and a second tap can place the caret. Repeat with top/bottom toolbar, a private tab, and after switching profiles. The native keyboard layout test also checks selection through accessibility.
+- Windows: click an unfocused URL once and verify full selection; click again to place the caret. Check Ctrl+L, keyboard focus and typing/replacement. Blank start page remains empty.
+
+
+## v0.8.21 download metadata and settings
+
+- Download a file from a website; verify link, filename, reported size and host in the confirmation. Copy/paste, edit link, check size, rename and confirm. Unchanged website requests must use the original engine/profile cookies; an edited link must never inherit those cookies. HEAD previews are anonymous and may be refused.
+- Verify persisted source and final redirected URL, MIME type, host, server header where available, size, copy actions, search and sorting in the manager, including after restarting. Older records show unavailable link when not recorded. Retry/edit must create a new task without changing an existing partial or finished file.
+- Test profile-scoped connection settings 1–4 and per-transfer speed limits including 0 (unlimited). Verify output hash against test fixture under cap/uncapped, pause/resume, changed validator rejection and range fallback. Native Windows website operations retain engine behavior; private Windows website source editing is unavailable.
+- Upgrade a v4 database with old download rows, verify additive v5 migration; export/restore new details and old backup without details, check profile isolation and cascade removal. Private metadata must never enter SQLite. Explicitly copied URLs may remain in the OS clipboard.
+- Native SDK and device checks remain necessary for popup UI, network behavior and measured throughput.

@@ -14,6 +14,38 @@ import kotlin.concurrent.thread
 
 @RunWith(AndroidJUnit4::class)
 class NativeSmokeTest {
+    @Test fun downloadsFollowRedirectsWithDestinationCookies(){
+        val server=ServerSocket(0,16,InetAddress.getByName("127.0.0.1"))
+        val base="http://127.0.0.1:${server.localPort}"
+        val requests=java.util.concurrent.CopyOnWriteArrayList<String>()
+        val worker=thread(isDaemon=true){
+            while(!server.isClosed)try{
+                server.accept().use{socket->
+                    socket.soTimeout=2000
+                    val reader=socket.getInputStream().bufferedReader()
+                    val headers=mutableListOf<String>()
+                    while(true){val line=reader.readLine()?:break;if(line.isEmpty())break;headers.add(line)}
+                    requests.add(headers.joinToString(" "))
+                    val response=when{
+                        headers.firstOrNull()?.contains("/start ")==true->"HTTP/1.1 302 Found\r\nLocation: /file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        headers.firstOrNull()?.contains("/bad ")==true->"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        else->"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmoon"
+                    }
+                    socket.getOutputStream().apply{write(response.toByteArray());flush()}
+                }
+            }catch(_:Exception){}
+        }
+        try{
+            val destinations=mutableListOf<String>()
+            val result=Downloads.openDownload("$base/start",null,{url->destinations.add(url);if(url.endsWith("/start"))"one=1" else "two=2"},{false})
+            try{assertTrue(result.authenticated);assertEquals("moon",result.connection.inputStream.use{it.readBytes().decodeToString()})}
+            finally{result.connection.disconnect()}
+            assertEquals(listOf("$base/start","$base/file"),destinations)
+            assertTrue(requests[0].contains("one=1"));assertFalse(requests[1].contains("one=1"));assertTrue(requests[1].contains("two=2"))
+            assertTrue(runCatching{Downloads.openDownload("$base/bad",null,{null},{false})}.isFailure)
+            assertTrue(runCatching{Downloads.openDownload("$base/file",null,{null},{true})}.isFailure)
+        }finally{server.close();worker.join(3000)}
+    }
     @Test fun webViewNavigationAndRustCore(){
         val server=ServerSocket(0,16,InetAddress.getByName("127.0.0.1"))
         val url="http://127.0.0.1:${server.localPort}/native-smoke"

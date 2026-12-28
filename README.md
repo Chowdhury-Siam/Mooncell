@@ -1,4 +1,4 @@
-# Mooncell v0.8.19
+# Mooncell v0.8.21
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -7,12 +7,24 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
 
+## v0.8.21 — Advanced download details and customization
+
+- Website download prompts display editable HTTP(S) links, copy/paste, editable filename, reported size, server host and MIME type. Explicit public HEAD checks can fill missing metadata without forwarding website cookies. Unknown sizes remain unknown until the response or completion.
+- The download manager stores regular source links, final redirected URLs, response MIME/server header where exposed, and managed transfer settings. Copy links, view details, search by URL, sort by name/size/status/newest, and edit/retry a link as a new task without modifying an existing file or partial transfer.
+- Each profile has a 1–4 connection limit and optional approximate per-transfer speed limit (0–102400 KiB/s). Capped managed transfers use a single stream, with bounded buffers. Settings apply to new/resumed managed transfers; the original native Windows WebView2 download operation keeps its own engine behavior.
+- Edited website links use a public request without inherited cookies. Windows private website downloads retain the original request and support copying; Android private downloads may edit links in memory. No private source history is persisted. Regular download links may contain expiring access tokens and are included in the encrypted download-history backup; remove a record if you no longer want its URL retained.
+- Additive schema v5 migration preserves old download rows, app settings, profiles and tabs. Links absent from older records cannot be reconstructed. Existing native Android and Windows download engines, app lock and session retention remain.
+
+## v0.8.20 — Address bar selection
+
+- Android and Windows select the entire current address on entering the URL editor. Typing or pasting replaces it; ordinary caret and selection editing remains available afterwards.
+
 ## v0.8.19 — Native download manager
 
 - New compact Android and Windows download manager pages: search, status filters, transfer counters, live throughput estimates, progress and ETA, per-item controls and bulk pause/resume. Existing open/share/save or Windows file-folder actions remain available. Removing records does not delete completed downloads.
 - Add public direct HTTP(S) links to a two-transfer queue. Android keeps its existing website-download and foreground-service handling; Windows runs direct transfers separately while preserving the native WebView2 path for website authentication.
 - Public HTTPS downloads with a known size and strong ETag may use up to four parallel validated ranges, committed in order to preserve a contiguous partial file. Unsupported initial range requests fall back to ordinary streaming; interrupted valid prefixes can be resumed. No range requests forward website cookies. Private Android downloads retain temporary single-stream handling; Windows private website downloads retain their existing explicit save picker.
-- Regular download records and resumable partial files survive process termination; queued jobs that never started are marked interrupted rather than silently restarting unverified URLs. Resuming requires unchanged server validators. Native WebView2 operations may not be resumable after a process restart. Automatic scheduling, retrying arbitrary failed links and a configurable speed limiter are not yet provided.
+- Regular download records and resumable partial files survive process termination; queued jobs that never started are marked interrupted rather than silently restarting unverified URLs. Resuming requires unchanged server validators. Native WebView2 operations may not be resumable after a process restart. Automatic scheduling was not included in this release. v0.8.21 adds link-based retry and managed speed limits.
 
 ## v0.8.18 — Guided Windows extension installation
 

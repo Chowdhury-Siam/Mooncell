@@ -177,7 +177,7 @@ fn restore_snapshot(db:&Connection,v:&Value,req:&Value,created:&mut Vec<PathBuf>
         for r in arr(v,"filter_subscriptions")?{let url=string(r,1)?;let body=string(r,2)?;if !web_url(url)||!url.starts_with("https://")||body.len()>2*1024*1024{return Err("Invalid filter subscription".into())}tx.execute("INSERT INTO filter_subscriptions(profile,url,body,updated) VALUES(?,?,?,?)",params![mapped(&profiles,r,0)?,url,body,num(r,3)?])?;}
     }
     if has("downloads"){for r in arr(v,"downloads")?{
-        let previous=string(r,3)?;let status=if previous=="Completed"{"Completed (file not restored)"}else if previous=="In progress"||previous=="Paused"{"Interrupted"}else{previous};
+        let previous=string(r,3)?;let status=if previous=="Completed"{"Completed (file not restored)"}else if previous=="In progress"||previous=="Paused"||previous=="Queued"{"Interrupted"}else{previous};
         tx.execute("INSERT INTO downloads(profile,name,path,status,received,total) VALUES(?,?, '',?,?,?)",params![mapped(&profiles,r,1)?,string(r,2)?,status,num(r,4)?,num(r,5)?])?;
         if downloads.insert(num(r,0)?,tx.last_insert_rowid()).is_some(){return Err("Duplicate download".into())}
     }}

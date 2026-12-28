@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.IO.Compression;
 using NativeBrowser;
 using var doc=JsonDocument.Parse("""
 {
@@ -45,6 +46,39 @@ try{
     var copy=ChromeExtensionImport.Copy(candidates[0].Folder,Path.Combine(fixture,"managed"));
     Check(File.Exists(Path.Combine(copy,"main.js"))&&Directory.Exists(Path.Combine(copy,"_locales"))&&!Directory.Exists(Path.Combine(copy,"_metadata")),"unpacked managed copy");
     Check(File.Exists(Path.Combine(folder,"_metadata","verified_contents.json")),"Chrome original unchanged");
+    Check(ChromeExtensionImport.StoreUrl(null)==ChromeExtensionImport.StoreHome,"store home");
+    Check(ChromeExtensionImport.StoreUrl("https://chromewebstore.google.com/detail/example").EndsWith("/detail/example"),"store item handoff");
+    void Reject(Action action,string label){bool rejected=false;try{action();}catch(InvalidOperationException){rejected=true;}catch(IOException){rejected=true;}Check(rejected,label);}
+    Reject(()=>ChromeExtensionImport.StoreUrl("https://chromewebstore.google.com.evil.example/"),"reject fake store host");
+    Reject(()=>ChromeExtensionImport.StoreUrl("https://user@chromewebstore.google.com/"),"reject store userinfo");
+    Reject(()=>ChromeExtensionImport.StoreUrl("file:///test"),"reject non-HTTPS store URL");
+    var zipPath=Path.Combine(fixture,"package.zip");
+    void Zip(string archive,params (string Name,string Data)[] files){
+        using var zip=ZipFile.Open(archive,ZipArchiveMode.Create);
+        foreach(var file in files){using var writer=new StreamWriter(zip.CreateEntry(file.Name).Open());writer.Write(file.Data);}
+    }
+    var manifest=File.ReadAllText(Path.Combine(folder,"manifest.json"));
+    Zip(zipPath,("extension/manifest.json",manifest),("extension/main.js","// fixture"));
+    var fromZip=ChromeExtensionImport.ExtractZip(zipPath,Path.Combine(fixture,"managed"));
+    Check(File.Exists(Path.Combine(fromZip,"main.js")),"ZIP wrapper directory install");
+    var rootZip=Path.Combine(fixture,"root.zip");
+    Zip(rootZip,("manifest.json",manifest));
+    Check(File.Exists(Path.Combine(ChromeExtensionImport.ExtractZip(rootZip,Path.Combine(fixture,"managed")),"manifest.json")),"ZIP root manifest");
+    var malicious=Path.Combine(fixture,"traversal.zip");
+    Zip(malicious,("../escape.js","bad"),("manifest.json",manifest));
+    Reject(()=>ChromeExtensionImport.ExtractZip(malicious,Path.Combine(fixture,"managed")),"ZIP traversal rejected");
+    Check(!File.Exists(Path.Combine(fixture,"managed","escape.js")),"no escaped file");
+    var duplicate=Path.Combine(fixture,"duplicate.zip");
+    Zip(duplicate,("manifest.json",manifest),("manifest.json",manifest));
+    Reject(()=>ChromeExtensionImport.ExtractZip(duplicate,Path.Combine(fixture,"managed")),"duplicate ZIP path rejected");
+    var invalid=Path.Combine(fixture,"invalid.zip");
+    Zip(invalid,("manifest.json",manifest),("C:/evil.js","bad"));
+    Reject(()=>ChromeExtensionImport.ExtractZip(invalid,Path.Combine(fixture,"managed")),"absolute ZIP path rejected");
+    var missing=Path.Combine(fixture,"missing.zip");
+    Zip(missing,("main.js","// no manifest"));
+    Reject(()=>ChromeExtensionImport.ExtractZip(missing,Path.Combine(fixture,"managed")),"missing manifest rejected");
+    Check(!Directory.EnumerateDirectories(Path.Combine(fixture,"managed"),"stage-*").Any(),"staging cleaned on success and failure");
+
 }finally{Directory.Delete(fixture,true);}
 
 // Simulate restricted desktop WinRT subscriptions and getters without a GUI session.
@@ -65,3 +99,13 @@ Check(fallback,"contrast fallback is used after provider failure");
 var primary=OptionalAppearance.Read(()=>42,()=>0,AppearanceFailure);
 Check(primary==42&&appearanceErrors==2,"working provider preserved");
 Check(!OptionalAppearance.Try(Unavailable,AppearanceFailure),"event unsubscribe failure does not escape");
+
+// Range batches must always be contiguous, bounded and honor a recovered offset.
+var planned=DownloadRanges.Batch(17,10L*1024*1024+31);
+Check(planned.Count==4&&planned[0].Start==17&&planned.Zip(planned.Skip(1)).All(pair=>pair.First.End+1==pair.Second.Start),"bounded contiguous range batch");
+long completed=planned[^1].End+1;
+var tail=DownloadRanges.Batch(completed,10L*1024*1024+31);
+Check(tail[0].Start==completed&&tail[^1].End==10L*1024*1024+30,"resume tail exact size");
+Check(DownloadRanges.Batch(100,100).Count==0,"already complete");
+Check(DownloadRanges.Batch(long.MaxValue-2,long.MaxValue).Single()==(long.MaxValue-2,long.MaxValue-1),"range overflow safe");
+Check(DownloadRanges.Strong("\"v1\"")&&!DownloadRanges.Strong("W/\"v1\"")&&!DownloadRanges.Strong(null),"strong validator required");

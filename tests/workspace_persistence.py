@@ -43,7 +43,7 @@ def main():
         # Match the Rust v3 completion marker after the idempotent migration.
         version = int(re.search(r'db.pragma_update\(None,"user_version",(\d+)\)\?;',source).group(1))
         db.execute(f"PRAGMA user_version={version}")
-        assert db.execute("PRAGMA user_version").fetchone()==(4,)
+        assert db.execute("PRAGMA user_version").fetchone()==(5,)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('sync_state','sync_pending')").fetchall()
         assert db.execute("SELECT url FROM tabs WHERE id=?",(t,)).fetchone()==("https://example.org/",)
         assert db.execute("SELECT name FROM profiles WHERE id=2").fetchone()==("Work",)
@@ -71,7 +71,8 @@ def main():
             db.execute("INSERT INTO bookmarks(profile,url,title) VALUES(1,'https://example.org','Saved')")
             db.execute("INSERT INTO history(profile,url,title) VALUES(1,'https://example.org','Visited')")
             db.execute("INSERT INTO preferences(profile,key,value) VALUES(1,'theme','dark')")
-            db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(1,'saved.txt','/saved.txt','Complete')")
+            download_id=db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(1,'saved.txt','/saved.txt','Complete')").lastrowid
+            db.execute("INSERT INTO download_details(id,source,final_url,mime,connections,limit_kib) VALUES(?,?,?,?,?,?)",(download_id,"https://example.org/file","https://cdn.example.org/file","application/zip",2,256))
             db.execute("INSERT INTO app_lock(singleton,salt,digest) VALUES(1,?,?)",(b'test-salt',b'test-digest'))
         db.close()
         process=multiprocessing.Process(target=abrupt,args=(path,))
@@ -83,6 +84,7 @@ def main():
         assert db.execute("SELECT title FROM history WHERE profile=1").fetchall()==[("Visited",)]
         assert db.execute("SELECT value FROM preferences WHERE profile=1 AND key='theme'").fetchone()==("dark",)
         assert db.execute("SELECT name FROM downloads WHERE profile=1").fetchall()==[("saved.txt",)]
+        assert db.execute("SELECT source,final_url,connections,limit_kib FROM download_details").fetchone()==("https://example.org/file","https://cdn.example.org/file",2,256)
         with db:
             db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(1,'queued.bin','/queued.bin','Queued')")
             db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(2,'work.bin','/work.bin','Queued')")

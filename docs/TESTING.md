@@ -82,3 +82,21 @@ The external profile test now asserts that creating and switching between native
 - Choose Allow or Deny for audible autoplay, switch profiles and return; the explicit choice should be remembered only for that origin/profile. Reset the choice from Privacy & security, then test the prompt again. Private tabs must not persist the choice.
 - Verify session files are encrypted, URL/profile bound and removed on close, profile deletion and clear-website-data. Force-stop and restore the regular tab list; corrupt/delete restore files and confirm URL fallback works.
 - Repeat same-profile tab selection, new blank tabs, permissions, and the v0.8.2 keyboard test. Measure actual latency and verify end-to-end on a device. No device/emulator was available for local runtime acceptance.
+
+
+## v0.8.18 extension acceptance
+
+- Windows: select a regular profile, open Settings → Extensions → Install from Chrome Web Store. Paste a real store listing, open in Chrome, install there, return and select Import installed extensions. Review the permission preview, cancel once, then install. Check the Chrome installation is unchanged.
+- Restart Mooncell, open the same profile, verify the extension remains present. Switch profiles: it must not be present in the other profile. Verify enable, disable, remove, declared popup/options/side pages with a compatible extension. Verify InPrivate does not automatically enable extensions. Verify ordinary tabs remain on restart.
+- Install a trusted unpacked folder and a ZIP with root manifest or one wrapper directory. Check source removal does not break the app-managed copy. Verify invalid ZIP paths, links, duplicate entries and absent manifest fail safely; no extracted content escapes the staging root. Test update by reimporting; extensions with unstable IDs may require manually removing the old version.
+- Android: Settings → Extensions displays the actual engine limit and profile-specific filtering controls. No fake extension install action is provided.
+- The existing CI WindowsFilters .NET test project covers ZIP extraction and Chrome URL validation. A Windows WebView2 runtime smoke test and manual acceptance remain required for real extension behavior.
+
+
+## v0.8.19 download manager acceptance
+
+- Queue three large public direct downloads on Android and Windows. Only two managed transfers run at a time, the third is queued. Check filtered lists, search, throughput, progress, ETA and cancellation.
+- Use a test HTTPS server with a strong ETag, Accept-Ranges and a known large length. Verify contiguous range offsets, correct output SHA-256, pause/resume and app force-stop recovery. Confirm server changes or malformed range responses never append unvalidated bytes. Verify fallback for servers that ignore ranges on the first batch.
+- Test HTTP, authenticated links and redirects; website downloads use only their owner's cookies, with no multiconnection requests for authenticated/private transfers. Explicit download files remain untouched on record removal. Profile-scoped direct jobs can coexist independently on Windows; native WebView2 transfer/profile switching remains engine-constrained.
+- Download histories, completed files and regular tabs remain after restart. Queued transfers that had not started become interrupted; no private session history is added to the database. Verify private download scratch data is cleaned on Android after a force stop.
+- CI range-planner tests cover bounded batches, offsets and the final byte. Native end-to-end transfer, throughput, integrity and device behavior require the platform runners.

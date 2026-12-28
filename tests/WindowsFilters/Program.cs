@@ -107,5 +107,7 @@ long completed=planned[^1].End+1;
 var tail=DownloadRanges.Batch(completed,10L*1024*1024+31);
 Check(tail[0].Start==completed&&tail[^1].End==10L*1024*1024+30,"resume tail exact size");
 Check(DownloadRanges.Batch(100,100).Count==0,"already complete");
+Check(DownloadRanges.Batch(0,10L*1024*1024,2).Count==2,"configured two connections");
+Check(DownloadRanges.Batch(0,10L*1024*1024,1).Count==1,"single connection cap");
 Check(DownloadRanges.Batch(long.MaxValue-2,long.MaxValue).Single()==(long.MaxValue-2,long.MaxValue-1),"range overflow safe");
 Check(DownloadRanges.Strong("\"v1\"")&&!DownloadRanges.Strong("W/\"v1\"")&&!DownloadRanges.Strong(null),"strong validator required");

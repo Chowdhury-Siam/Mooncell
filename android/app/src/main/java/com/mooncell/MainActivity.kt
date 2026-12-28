@@ -18,7 +18,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.activity.compose.setContent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,11 +43,16 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntOffset
@@ -126,21 +136,21 @@ class MainActivity : ComponentActivity() {
     private var entry by mutableStateOf("")
     private var overview by mutableStateOf(false)
     private var overviewKind by mutableIntStateOf(0)
-    private var regularCount by mutableIntStateOf(0)
+    private var globalTabRows by mutableStateOf<List<JSONObject>>(emptyList())
     private var shortcuts by mutableStateOf<List<JSONObject>>(emptyList())
     private var shortcutTitle by mutableStateOf("")
     private var shortcutUrl by mutableStateOf("")
     private var settingsContext by mutableStateOf(false)
     private val profileName:String get()=profiles.firstOrNull{it.id==profile}?.name?:"Personal"
     private fun reloadShortcuts(){shortcuts=NativeCore.list("shortcuts","profile" to profile)}
-    private fun refreshTabCount(){regularCount=NativeCore.list("all_tabs").size}
+    private fun refreshGlobalTabs(){globalTabRows=NativeCore.list("all_tabs")}
     private fun openSettings(){settingsContext=true;panel="settings"}
     private fun dismissPanel(){
         if(backupBusy)return
         clearWorkspacePreview();entry="";backupPassword="";remoteToken="";shortcutTitle="";shortcutUrl=""
         if(settingsContext&&panel!="settings"){
-            panel=when(panel){"filters","subscriptions","logins"->"settingsPrivacy";"homepage"->"settingsAppearance";"history","bookmarks","shortcuts"->"settingsData";"remote","backup","workspaceBackup"->"settingsBackup";"rename"->"profiles";else->"settings"}
-        }else{panel=if(panel=="rename")"profiles" else "";settingsContext=false}
+            panel=when(panel){"filters","subscriptions","logins"->"settingsPrivacy";"homepage"->"settingsAppearance";"history","bookmarks","shortcuts"->"settingsData";"remote","backup","workspaceBackup"->"settingsBackup";else->"settings"}
+        }else{panel="";settingsContext=false}
     }
     private fun openShortcuts(){reloadShortcuts();shortcutTitle="";shortcutUrl="";panel="shortcuts"}
     private fun bookmarkCurrent(){safe{
@@ -179,7 +189,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun refreshOverview(){
-        val regular=NativeCore.list("all_tabs");regularCount=regular.size
+        val regular=NativeCore.list("all_tabs");globalTabRows=regular
         overviewRows=regular+tabs.filter{it.privateMode}.map{
             JSONObject().put("id",it.id).put("profile",profile).put("profile_name",profiles.firstOrNull{p->p.id==profile}?.name?:"Profile").put("url",it.url).put("title",it.title).put("private",true)
         }
@@ -318,7 +328,7 @@ class MainActivity : ComponentActivity() {
                 refreshProfiles()
                 val next=restored.getLong("active_profile")
                 if(profiles.any{it.id==profile})switchProfile(next) else {loadProfile(next);clearEngineProfile(engineName(1L))}
-                refreshTabCount();notifyUser("Restored "+restored.getInt("profiles")+" profiles"+if(restored.optInt("unavailable")>0)" · "+restored.optInt("unavailable")+" local records unavailable" else "")
+                refreshGlobalTabs();notifyUser("Restored "+restored.getInt("profiles")+" profiles"+if(restored.optInt("unavailable")>0)" · "+restored.optInt("unavailable")+" local records unavailable" else "")
             }}.onFailure{notifyUser(it.message?:"Restore rolled back")}
         }}
     }
@@ -333,8 +343,8 @@ class MainActivity : ComponentActivity() {
     private val maintenanceHandler=android.os.Handler(android.os.Looper.getMainLooper())
     private var foreground=false
     private val maintenanceTick=object:Runnable{override fun run(){if(foreground&&!switching){safe{updateSubscriptions()};maintenanceHandler.postDelayed(this,15*60_000L)}}}
-    override fun onResume(){super.onResume();selected?.session?.onResume();foreground=true;maintenanceHandler.removeCallbacks(maintenanceTick);maintenanceHandler.post(maintenanceTick)}
-    override fun onPause(){foreground=false;maintenanceHandler.removeCallbacks(maintenanceTick);selected?.session?.onPause();super.onPause()}
+    override fun onResume(){super.onResume();foreground=true;allLive().forEach{it.session?.onResume()};maintenanceHandler.removeCallbacks(maintenanceTick);maintenanceHandler.post(maintenanceTick)}
+    override fun onPause(){foreground=false;maintenanceHandler.removeCallbacks(maintenanceTick);allLive().forEach{it.session?.onPause()};super.onPause()}
     private var remoteUrl by mutableStateOf("")
     private var remoteToken by mutableStateOf("")
     private fun remoteTransfer(upload:Boolean){
@@ -431,7 +441,7 @@ class MainActivity : ComponentActivity() {
         // the engine until a real website or an engine-specific action needs it.
         safe {
             loadProfile(profile)
-            if(!Downloads.active())NativeCore.call("downloads_recover","profile" to profile)
+            if(!Downloads.active())profiles.forEach{NativeCore.call("downloads_recover","profile" to it.id)}
             if(savedInstanceState==null)handleIntent(intent)
         }
         setContent { BrowserTheme { Browser() } }
@@ -469,7 +479,7 @@ class MainActivity : ComponentActivity() {
             ?:NativeCore.list("tabs","profile" to id).firstOrNull()?.getLong("id")
             ?:(NativeCore.call("new_tab","profile" to id,"url" to (NativeCore.call("settings","profile" to id) as JSONObject).optString("homepage").ifBlank{"about:blank"}) as Number).toLong())
         check(NativeCore.call("select_tab","profile" to id,"id" to targetId)==true){"Tab no longer exists"}
-        capturePreview();selected?.session?.onPause();parked[profile]=tabs.toList()
+        capturePreview();parked[profile]=tabs.toList()
         tabs.clear();selected=null
         loadProfile(id,true)
         overview=false;settingsContext=false;entry="";backupPassword="";remoteToken="";records=emptyList();overviewRows=emptyList();subscriptionCheck=0
@@ -481,13 +491,13 @@ class MainActivity : ComponentActivity() {
         loginVault=LoginVault(this,id)
         settings=NativeCore.call("settings","profile" to id) as JSONObject
         val rows=NativeCore.list("tabs","profile" to id)
-        previous.filter{t->rows.none{it.getLong("id")==t.id&&it.getString("url")==t.url}}.forEach{dispose(it)}
-        tabs.addAll(rows.map{r->previous.firstOrNull{it.id==r.getLong("id")&&it.url==r.getString("url")}?:Tab(r.getLong("id"),r.getString("url"),r.getString("title"),false,r.optString("group"),r.optBoolean("pinned"))})
+        previous.filter{t->rows.none{it.getLong("id")==t.id&&(it.getString("url")==t.url||it.getString("url")==t.pendingUrl)}}.forEach{dispose(it)}
+        tabs.addAll(rows.map{r->previous.firstOrNull{it.id==r.getLong("id")&&(it.url==r.getString("url")||it.pendingUrl==r.getString("url"))}?:Tab(r.getLong("id"),r.getString("url"),r.getString("title"),false,r.optString("group"),r.optBoolean("pinned"))})
         tabs.forEach{it.owner=id;it.settings=settings}
         if(!reuse||id !in configuredBlockers)updateBlocker()
         if(tabs.isEmpty())newTab() else {val chosen=(NativeCore.call("active_tab","profile" to id) as Number).toLong();select(tabs.firstOrNull{it.id==chosen}?:tabs.first())}
         getPreferences(MODE_PRIVATE).edit().putLong("profile",id).apply()
-        reloadShortcuts();refreshTabCount();panel=""
+        reloadShortcuts();refreshGlobalTabs();panel=""
     }
     private fun save(tab: Tab, p: Long, visit: Boolean = false) {
         if(tab.privateMode||tab.pendingUrl!=null)return
@@ -515,6 +525,8 @@ class MainActivity : ComponentActivity() {
         val w=WebView(this)
         try{WebViewCompat.setProfile(w,name)}catch(e:Exception){w.destroy();providerError="Cannot open isolated WebView profile: "+(e.message?:"unsupported provider");return null}
         tab.session=w;configureView(w,tab);w.setBackgroundColor(engineCoverColor())
+        // Do not tell Android to waive renderer importance merely because another tab is visible.
+        w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,false)
         fun owns()=tab.session===w
         fun location(url:String?){
             if(!owns()||url==null||!allowed(url))return
@@ -588,7 +600,13 @@ class MainActivity : ComponentActivity() {
         w.setDownloadListener{url,agent,disposition,mime,_->
             if(selected===tab&&(url.startsWith("https://")||url.startsWith("http://"))){
                 showBrowserPrompt("Download file?",url,"Download"){
-                    if(selected===tab)Downloads.startUrl(this,p,tab.privateMode,url,agent,disposition,mime,WebViewCompat.getProfile(w).cookieManager.getCookie(url)){if(profile==p&&panel=="downloads")records=Downloads.list(p,tab.privateMode);notifyUser("Check Downloads")}
+                    if(selected===tab)safe{
+                        val cookies=WebViewCompat.getProfile(w).cookieManager
+                        Downloads.startUrl(this,p,tab.privateMode,url,agent,disposition,mime,{target->cookies.getCookie(target)}){
+                            if(!isDestroyed&&profile==p&&panel=="downloads"&&selected?.privateMode==tab.privateMode)records=Downloads.list(p,tab.privateMode)
+                        }
+                        notifyUser("Download started")
+                    }
                 }
             }else if(selected===tab)notifyUser("This download type is not supported")
         }
@@ -600,7 +618,7 @@ class MainActivity : ComponentActivity() {
         return w
     }
     private fun select(tab:Tab){
-        if(selected!==tab){capturePreview();selected?.session?.onPause()}
+        if(selected!==tab)capturePreview()
         selected=tab;tab.lastActive=++clock
         if(!tab.privateMode)safe{NativeCore.call("select_tab","profile" to tab.owner,"id" to tab.id)}
         if(tab.privateMode)window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
@@ -608,17 +626,27 @@ class MainActivity : ComponentActivity() {
         if(tab.session!=null||tab.url!="about:blank"||tab.snapshot!=null)(tab.session?:makeSession(tab))?.onResume()
         evict()
     }
+    // Keep the most recently selected regular page per profile before filling the
+    // bounded pool with other recent pages; no timer-driven discards.
+    private fun protectedLiveTabs():Set<Tab>{
+        val recent=allLive().filter{it.session!=null&&!it.privateMode}.groupBy{it.owner}
+            .values.mapNotNull{group->group.maxByOrNull{it.lastActive}}.sortedByDescending{it.lastActive}
+        return ((listOfNotNull(selected?.takeIf{it.session!=null})+recent).distinct()).take(12).toSet()
+    }
     private fun evict(){
-        // Per-profile cap and a bounded global pool; keep the most recent views across profiles.
         val limit=(settings.optString("tab_limit","3").toIntOrNull()?:3).coerceIn(1,12)
-        tabs.filter{it!==selected&&it.session!=null}.sortedByDescending{it.lastActive}.drop(limit-1).forEach{dispose(it,true)}
-        allLive().filter{it!==selected&&it.session!=null}.sortedByDescending{it.lastActive}.drop(11).forEach{dispose(it,true)}
-        // Avoid unbounded saved WebView states.
+        val protected=protectedLiveTabs()
+        val local=tabs.filter{it.session!=null}
+        local.filter{it !in protected}.sortedByDescending{it.lastActive}
+            .drop((limit-local.count{it in protected}).coerceAtLeast(0)).forEach{dispose(it,true)}
+        val live=allLive().filter{it.session!=null}
+        live.filter{it !in protected}.sortedByDescending{it.lastActive}
+            .drop((12-live.count{it in protected}).coerceAtLeast(0)).forEach{dispose(it,true)}
         allLive().filter{it.session==null&&it.snapshot!=null}.sortedByDescending{it.lastActive}.drop(12).forEach{it.snapshot=null}
     }
     private fun allocateTab(privateMode:Boolean,url:String,activate:Boolean=false):Tab{
         val id=if(privateMode)nextPrivate-- else (NativeCore.call("new_tab","profile" to profile,"url" to url,"activate" to activate) as Number).toLong()
-        val tab=Tab(id,url,"",privateMode).also{it.owner=profile;it.settings=settings};tabs.add(tab);if(!privateMode)refreshTabCount();return tab
+        val tab=Tab(id,url,"",privateMode).also{it.owner=profile;it.settings=settings};tabs.add(tab);if(!privateMode)refreshGlobalTabs();return tab
     }
     private fun newTab(privateMode:Boolean=false,url:String=if(privateMode)"about:blank" else settings.optString("homepage").ifBlank{"about:blank"}){
         val tab=allocateTab(privateMode,url,true);select(tab);panel="";settingsContext=false;overview=false
@@ -636,7 +664,7 @@ class MainActivity : ComponentActivity() {
         dispose(tab);tabs.remove(tab)
         if(!tab.privateMode){NativeCore.call("close_tab","profile" to profile,"id" to tab.id);ProfilePreview.remove(this,profile,tab.id)}
         if(tabs.none{it.privateMode}){privateNames.remove(profile)?.let{clearEngineProfile(it)};if(!Downloads.active())Downloads.clearPrivate()}
-        refreshTabCount();if(tabs.isEmpty())newTab()else if(selected==null)select(tabs.last())
+        refreshGlobalTabs();if(tabs.isEmpty())newTab()else if(selected==null)select(tabs.last())
     }
     private fun navigate(raw:String){
         safe{
@@ -651,20 +679,79 @@ class MainActivity : ComponentActivity() {
             evict();panel="";settingsContext=false
         }
     }
+    private var exportDownloadPath:String?=null
+    private val saveDownloadPicker=registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){uri->
+        val path=exportDownloadPath;exportDownloadPath=null
+        if(uri!=null&&path!=null){
+            thread{val result=runCatching{
+                val file=Downloads.completedFile(this,path)
+                contentResolver.openOutputStream(uri,"wt")?.use{out->file.inputStream().use{it.copyTo(out)}}?:error("Cannot open destination")
+            };runOnUiThread{notifyUser(result.exceptionOrNull()?.message?:"Download saved")}}
+        }
+    }
+    private fun saveDownload(item:JSONObject){
+        val path=item.getString("path");Downloads.completedFile(this,path)
+        exportDownloadPath=path;saveDownloadPicker.launch(item.getString("name"))
+    }
     private fun openRecords(op: String) { records = if(op=="downloads") Downloads.list(profile,selected?.privateMode==true) else NativeCore.list(op,"profile" to profile); panel=op }
-    private fun tabMeta(tab:Tab){if(!tab.privateMode)NativeCore.call("tab_meta","profile" to profile,"id" to tab.id,"group" to tab.group,"pinned" to tab.pinned)}
-    private fun removeProfile(id:Long){if(id==profiles.firstOrNull()?.id||id==profile||Downloads.active()||subscriptionBusy)return
-        showBrowserPrompt("Delete profile?","Its browsing data will be removed. Downloaded files are kept.","Delete"){safe{
+    private fun tabMeta(tab:Tab){if(!tab.privateMode){NativeCore.call("tab_meta","profile" to profile,"id" to tab.id,"group" to tab.group,"pinned" to tab.pinned);refreshGlobalTabs()}}
+    private fun removeProfile(id:Long){
+        val target=profiles.firstOrNull{it.id==id}?:return
+        if(id==profiles.minOfOrNull{it.id}){notifyUser("Keep the default profile");return}
+        if(Downloads.active()||subscriptionBusy||backupBusy){notifyUser("Finish active downloads or background work first");return}
+        if(id==profile&&!canSwitchProfile())return
+        showBrowserPrompt("Delete ${target.name}?","Its tabs, browsing data and website sessions will be removed. Downloaded files are kept.","Delete"){safe{
+            if(id==profile){
+                val fromSettings=settingsContext
+                val fallback=profiles.minByOrNull{it.id}!!.id
+                switchProfile(fallback)
+                if(profile==id)return@safe
+                panel="profiles";settingsContext=fromSettings
+            }
             parked.remove(id)?.forEach{dispose(it)};clearEngineProfile(engineName(id))
             File(filesDir,"gecko-profiles/profile-$id").deleteRecursively()
-            ProfilePreview.removeProfile(this,id);AutoplayChoices.clear(this,id);LoginVault(this,id).clear();NativeCore.call("delete_profile","profile" to id);refreshProfiles();refreshTabCount();if(overview)refreshOverview()
+            ProfilePreview.removeProfile(this,id);AutoplayChoices.clear(this,id);LoginVault(this,id).clear()
+            configuredBlockers.remove(id)
+            NativeCore.call("delete_profile","profile" to id);refreshProfiles();refreshGlobalTabs();if(overview)refreshOverview()
         }}
+    }
+    private fun persistProfileOrder(){
+        try{NativeCore.call("reorder_profiles","ids" to JSONArray(profiles.map{it.id}))}
+        finally{refreshProfiles()}
+    }
+    private fun moveProfile(id:Long,delta:Int):Boolean{
+        val from=profiles.indexOfFirst{it.id==id}
+        val to=from+delta
+        if(from<0||to !in profiles.indices)return false
+        profiles.add(to,profiles.removeAt(from));return true
+    }
+    private fun refreshSelectedPage(){
+        val tab=selected?:return
+        if(tab.url=="about:blank"&&tab.pendingUrl==null)reloadShortcuts()
+        else if(tab.session==null)select(tab) else tab.session?.reload()
+    }
+    private fun swipeTab(direction:Int){
+        val tab=selected?:return
+        if(switching||backupBusy||browserPrompt!=null||pendingFile!=null||pendingPermission!=null)return
+        if(tab.privateMode){
+            val local=tabs.filter{it.privateMode}.sortedByDescending{it.pinned}
+            local.getOrNull(local.indexOf(tab)+direction)?.let{select(it)}
+        }else{
+            // Same order as the all-tabs overview, including other profiles.
+            val ordered=NativeCore.list("all_tabs")
+            val from=ordered.indexOfFirst{it.getLong("id")==tab.id}
+            if(from>=0)ordered.getOrNull(from+direction)?.let{selectOverview(it)}
+        }
     }
     override fun onTrimMemory(level:Int){
         super.onTrimMemory(level)
+        // UI_HIDDEN is not a memory-pressure signal. Keep the protected profile
+        // pages when possible, even if Android trims ordinary inactive tabs.
         if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW&&level!=android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN){
-            val keep=if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)0 else 2
-            allLive().filter{it!==selected&&it.session!=null}.sortedByDescending{it.lastActive}.drop(keep).forEach{dispose(it,true)}
+            val protected=protectedLiveTabs()
+            val extras=allLive().filter{it !in protected&&it.session!=null}.sortedByDescending{it.lastActive}
+            val keep=if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)2 else 0
+            extras.drop(keep).forEach{dispose(it,true)}
         }
     }
     override fun onDestroy(){
@@ -919,7 +1006,7 @@ class MainActivity : ComponentActivity() {
         ChromeSection("About"){ChromeRow("Browser information",icon="info"){panel="settingsAbout"}}
     }
     private fun panelTitle()=when(panel){
-        "chooseProfile"->"Open tab in";"profiles"->"Profiles";"rename"->"Rename profile";"extensions"->"Extensions";"history"->"History";"bookmarks"->"Bookmarks";"settings"->"Settings";"settingsSearch"->"Search engine";"settingsAppearance"->"Appearance";"settingsPrivacy"->"Privacy and security";"settingsPerformance"->"Performance";"settingsData"->"Personal data";"settingsBackup"->"Backup & Restore";"workspaceBackup"->"Backup & Restore";"settingsAbout"->"About";"shortcuts"->"Start page shortcuts";"homepage"->"Homepage";"downloads"->"Downloads";"filters"->"Custom blocking rules";"subscriptions"->"Filter subscriptions";"backup"->"Encrypted backup";"remote"->"Remote backup";"logins"->"Saved logins";"tabmeta"->"Tab settings";else->"Browser menu"
+        "chooseProfile"->"Open tab in";"profiles"->"Profiles";"extensions"->"Extensions";"history"->"History";"bookmarks"->"Bookmarks";"settings"->"Settings";"settingsSearch"->"Search engine";"settingsAppearance"->"Appearance";"settingsPrivacy"->"Privacy and security";"settingsPerformance"->"Performance";"settingsData"->"Personal data";"settingsBackup"->"Backup & Restore";"workspaceBackup"->"Backup & Restore";"settingsAbout"->"About";"shortcuts"->"Start page shortcuts";"homepage"->"Homepage";"downloads"->"Downloads";"filters"->"Custom blocking rules";"subscriptions"->"Filter subscriptions";"backup"->"Encrypted backup";"remote"->"Remote backup";"logins"->"Saved logins";"tabmeta"->"Tab settings";else->"Browser menu"
     }
 
     @Composable private fun StartPage(){
@@ -970,19 +1057,35 @@ class MainActivity : ComponentActivity() {
     @Composable private fun AddressBar(){
         val focus=LocalFocusManager.current
         val keyboard=LocalSoftwareKeyboardController.current
-        val finishEditing={focus.clearFocus();keyboard?.hide();Unit}
         var editing by remember{mutableStateOf(false)}
+        val finishEditing={focus.clearFocus();keyboard?.hide();editing=false;Unit}
         val addressColor by animateColorAsState(if(editing)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,tween(140),label="address focus")
-        Surface(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=6.dp),shape=RoundedCornerShape(if(editing)22.dp else 28.dp),color=addressColor){
-            Row(Modifier.fillMaxWidth().padding(horizontal=3.dp,vertical=2.dp),verticalAlignment=Alignment.CenterVertically){
+        Surface(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=6.dp).mooncellEnter(Unit).animateContentSize(),shape=RoundedCornerShape(if(editing)22.dp else 28.dp),color=addressColor){
+            Row(Modifier.fillMaxWidth().then(if(editing)Modifier else Modifier.pointerInput(Unit){
+                var distance=0f
+                detectHorizontalDragGestures(onDragStart={distance=0f},onDragEnd={
+                    if(kotlin.math.abs(distance)>=48.dp.toPx())safe{swipeTab(if(distance<0f)1 else -1)}
+                },onDragCancel={distance=0f}){change,amount->change.consume();distance+=amount}
+            }).padding(horizontal=3.dp,vertical=2.dp),verticalAlignment=Alignment.CenterVertically){
                 ChromeButton("home","Start page",{finishEditing();navigate("about:blank")})
                 Icon(chromeIcon(if(!editing&&selected?.url?.startsWith("https://")==true)"privacy" else "search"),"Search engine: "+searchLabel(),Modifier.size(24.dp).clickable{finishEditing();openSearchSettings()},tint=MaterialTheme.colorScheme.onSurfaceVariant)
-                BasicTextField(value=address,onValueChange={address=it},singleLine=true,textStyle=MaterialTheme.typography.bodyLarge.copy(color=MaterialTheme.colorScheme.onSurface),cursorBrush=SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier=Modifier.weight(1f).padding(horizontal=8.dp,vertical=12.dp).onFocusChanged{editing=it.isFocused},
-                    keyboardOptions=KeyboardOptions(imeAction=ImeAction.Go),keyboardActions=KeyboardActions(onGo={finishEditing();navigate(address)}),
-                    decorationBox={inner->Box(contentAlignment=Alignment.CenterStart){if(address.isEmpty())Text("Search or type URL",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1);inner()}})
-                if(editing)ChromeButton("forward","Go",{finishEditing();navigate(address)})
-                else TabCount(regularCount+tabs.count{it.privateMode}){safe{showOverview()}}
+                if(editing){
+                    val requester=remember{FocusRequester()}
+                    var acquired by remember{mutableStateOf(false)}
+                    BasicTextField(value=address,onValueChange={address=it},singleLine=true,textStyle=MaterialTheme.typography.bodyLarge.copy(color=MaterialTheme.colorScheme.onSurface),cursorBrush=SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier=Modifier.weight(1f).padding(horizontal=8.dp,vertical=12.dp).focusRequester(requester).onFocusChanged{if(it.isFocused)acquired=true else if(acquired)editing=false},
+                        keyboardOptions=KeyboardOptions(imeAction=ImeAction.Go),keyboardActions=KeyboardActions(onGo={val value=address;finishEditing();navigate(value)}),
+                        decorationBox={inner->Box(contentAlignment=Alignment.CenterStart){if(address.isEmpty())Text("Search or type URL",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1);inner()}})
+                    LaunchedEffect(Unit){requester.requestFocus();keyboard?.show()}
+                    ChromeButton("forward","Go",{val value=address;finishEditing();navigate(value)})
+                }else{
+                    Box(Modifier.weight(1f).clickable{editing=true}.padding(horizontal=8.dp,vertical=12.dp).semantics{
+                        customActions=listOf(CustomAccessibilityAction("Previous tab"){safe{swipeTab(-1)};true},CustomAccessibilityAction("Next tab"){safe{swipeTab(1)};true})
+                    },contentAlignment=Alignment.CenterStart){
+                        Text(address.ifBlank{"Search or type URL"},maxLines=1,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.bodyMedium,color=if(address.isBlank())MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
+                    }
+                    ChromeButton("reload","Refresh page",{safe{refreshSelectedPage()}},enabled=selected!=null,modifier=Modifier.size(40.dp))
+                }
                 ChromeButton("menu","Browser menu",{finishEditing();panel="menu"})
             }
         }
@@ -991,15 +1094,15 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable private fun BrowserMenu(){
         val privateMode=selected?.privateMode==true
-        ModalBottomSheet(onDismissRequest={panel=""},containerColor=MaterialTheme.colorScheme.surface,shape=RoundedCornerShape(topStart=32.dp,topEnd=32.dp)){
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start=16.dp,end=16.dp,bottom=22.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        ModalBottomSheet(onDismissRequest={panel=""},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true),containerColor=MaterialTheme.colorScheme.surface,shape=RoundedCornerShape(topStart=32.dp,topEnd=32.dp)){
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start=16.dp,end=16.dp,bottom=22.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                     Text(profileName,style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
                     TextButton(onClick={refreshProfiles();panel="profiles"}){Text("Profiles")}
                 }
                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                     listOf(Triple("Bookmarks","bookmarks",!privateMode),Triple("History","history",!privateMode),Triple("Downloads","downloads",true)).forEach{(label,icon,enabled)->
-                        Surface(Modifier.weight(1f).height(90.dp).clickable(enabled=enabled){safe{openRecords(icon)}},shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.secondaryContainer){
+                        Surface(Modifier.weight(1f).height(76.dp).clickable(enabled=enabled){safe{openRecords(icon)}},shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.secondaryContainer){
                             Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
                                 Icon(chromeIcon(icon),null,Modifier.size(24.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)
                                 Text(label,style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSecondaryContainer,modifier=Modifier.padding(top=8.dp))
@@ -1019,12 +1122,79 @@ class MainActivity : ComponentActivity() {
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly){
                         ChromeButton("back","Back",{selected?.session?.goBack();panel=""},selected?.back==true)
                         ChromeButton("forward","Forward",{selected?.session?.goForward();panel=""})
-                        ChromeButton("reload","Reload",{selected?.let{if(it.session==null)select(it)else it.session?.reload()};panel=""})
+                        ChromeButton("reload","Reload",{safe{refreshSelectedPage()};panel=""})
                         ChromeButton("bookmarks","Bookmark page",{bookmarkCurrent()},!privateMode&&selected?.url!="about:blank")
                         ChromeButton("close","Close tab",{selected?.let{safe{closeTab(it)}};panel=""})
                     }
                 }
             }
+        }
+    }
+
+    @Composable private fun ProfileSettings(){
+        var menuId by remember{mutableStateOf<Long?>(null)}
+        var renameTarget by remember{mutableStateOf<Profile?>(null)}
+        var renameName by remember{mutableStateOf("")}
+        var dragging by remember{mutableStateOf<Long?>(null)}
+        val protectedId=profiles.minOfOrNull{it.id}
+        ChromeSection("Your profiles"){
+            profiles.forEach{p->key(p.id){
+                var rowHeight by remember{mutableIntStateOf(0)}
+                val index=profiles.indexOfFirst{it.id==p.id}
+                val highlight by animateColorAsState(if(dragging==p.id)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,tween(120),label="profile drag")
+                Box(Modifier.fillMaxWidth()){
+                    Row(Modifier.fillMaxWidth().background(highlight).onSizeChanged{rowHeight=it.height},verticalAlignment=Alignment.CenterVertically){
+                        Column(Modifier.weight(1f)){
+                            ChromeRow(p.name,if(p.id==profile)"Currently active" else "Switch profile","profile",onLongClick={menuId=p.id}){
+                                if(dragging==null)safe{switchProfile(p.id)}
+                            }
+                        }
+                        if(profiles.size>1)Box(Modifier.size(48.dp).semantics{
+                            contentDescription="Reorder ${p.name}"
+                            customActions=buildList{
+                                if(index>0)add(CustomAccessibilityAction("Move up"){safe{if(moveProfile(p.id,-1))persistProfileOrder()};true})
+                                if(index<profiles.lastIndex)add(CustomAccessibilityAction("Move down"){safe{if(moveProfile(p.id,1))persistProfileOrder()};true})
+                            }
+                        }.pointerInput(p.id){
+                            var distance=0f
+                            detectDragGesturesAfterLongPress(
+                                onDragStart={distance=0f;dragging=p.id;menuId=null},
+                                onDragEnd={dragging=null;safe{persistProfileOrder()}},
+                                onDragCancel={dragging=null;safe{refreshProfiles()}}
+                            ){change,amount->
+                                change.consume()
+                                distance+=amount.y
+                                val step=rowHeight.toFloat().coerceAtLeast(1f)
+                                while(distance>=step){if(!moveProfile(p.id,1)){distance=0f;break};distance-=step}
+                                while(distance<=-step){if(!moveProfile(p.id,-1)){distance=0f;break};distance+=step}
+                            }
+                        },contentAlignment=Alignment.Center){
+                            Icon(chromeIcon("reorder"),null,Modifier.size(22.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        else ChromeButton("menu","Profile options",{menuId=p.id})
+                    }
+                    DropdownMenu(expanded=menuId==p.id,onDismissRequest={menuId=null}){
+                        DropdownMenuItem(text={Text("Rename")},leadingIcon={Icon(chromeIcon("edit"),null)},onClick={menuId=null;renameName=p.name;renameTarget=p})
+                        DropdownMenuItem(text={Text("Delete")},leadingIcon={Icon(chromeIcon("delete"),null)},enabled=p.id!=protectedId,onClick={menuId=null;removeProfile(p.id)})
+                        if(profiles.size>1){
+                            HorizontalDivider()
+                            DropdownMenuItem(text={Text("Move up")},enabled=index>0,onClick={menuId=null;safe{if(moveProfile(p.id,-1))persistProfileOrder()}})
+                            DropdownMenuItem(text={Text("Move down")},enabled=index<profiles.lastIndex,onClick={menuId=null;safe{if(moveProfile(p.id,1))persistProfileOrder()}})
+                        }
+                    }
+                }
+            }}
+        }
+        Text("Hold a profile for options. Hold and drag its handle to reorder.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant,modifier=Modifier.padding(horizontal=12.dp))
+        OutlinedTextField(entry,{entry=it},label={Text("New profile name")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        Button(onClick={safe{val id=(NativeCore.call("create_profile","name" to entry) as Number).toLong();entry="";refreshProfiles();switchProfile(id)}},enabled=entry.isNotBlank()){Text("Create profile")}
+        renameTarget?.let{target->
+            AlertDialog(onDismissRequest={renameTarget=null},shape=RoundedCornerShape(30.dp),title={Text("Rename profile")},
+                text={OutlinedTextField(renameName,{renameName=it},label={Text("Profile name")},singleLine=true,modifier=Modifier.fillMaxWidth())},
+                confirmButton={Button(enabled=renameName.isNotBlank(),onClick={safe{
+                    NativeCore.call("rename_profile","profile" to target.id,"name" to renameName)
+                    refreshProfiles();renameTarget=null
+                }}){Text("Save")}},dismissButton={TextButton(onClick={renameTarget=null}){Text("Cancel")}})
         }
     }
 
@@ -1035,21 +1205,7 @@ class MainActivity : ComponentActivity() {
                             ChromeRow(p.name,if(p.id==profile)"Current profile" else "Open in this profile","profile"){safe{createTabFor(p.id,pendingTabUrl)}}
                         }
                     }
-                    "profiles" -> {
-                        ChromeSection("Your profiles"){
-                            profiles.forEach { p -> Row(verticalAlignment=Alignment.CenterVertically){
-                                Column(Modifier.weight(1f)){ChromeRow(p.name,if(p.id==profile)"Currently active" else "Switch profile","profile"){safe{switchProfile(p.id)}}}
-                                if(p.id!=profiles.firstOrNull()?.id&&p.id!=profile)ChromeButton("delete","Delete profile",{removeProfile(p.id)})
-                            }}
-                        }
-                        TextButton(onClick={entry=profiles.firstOrNull{it.id==profile}?.name.orEmpty();panel="rename"}){Text("Rename current profile")}
-                        OutlinedTextField(entry,{entry=it},label={Text("New profile name")},singleLine=true)
-                        Button(onClick={safe{ val id=(NativeCore.call("create_profile","name" to entry) as Number).toLong();entry="";refreshProfiles();switchProfile(id)}}){Text("Create profile")}
-                    }
-                    "rename" -> {
-                        OutlinedTextField(entry,{entry=it},label={Text("Profile name")})
-                        Button(onClick={safe{NativeCore.call("rename_profile","profile" to profile,"name" to entry);refreshProfiles();entry="";panel="profiles"}}){Text("Save")}
-                    }
+                    "profiles" -> ProfileSettings()
                     "tabmeta" -> {
                         selected?.let{tab->
                             FilterChip(selected=tab.pinned,onClick={safe{tab.pinned=!tab.pinned;tabMeta(tab)}},label={Text("Pinned")})
@@ -1110,7 +1266,7 @@ class MainActivity : ComponentActivity() {
                                 Text(settings.optString("tab_limit","3"),style=MaterialTheme.typography.headlineLarge,color=MaterialTheme.colorScheme.primary)
                                 var limit by remember { mutableFloatStateOf(settings.optString("tab_limit","3").toFloatOrNull()?:3f) }
                                 Slider(limit,{limit=it},valueRange=1f..12f,steps=10,onValueChangeFinished={safe{setting("tab_limit",limit.toInt().toString())}})
-                                Text("Per-profile live tab limit. Up to 12 recent tabs stay live across profiles; older tabs restore from saved URLs.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Up to 12 recent tabs stay live, prioritizing the last active page in each profile. Android may still reclaim renderers under memory pressure.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
@@ -1136,7 +1292,7 @@ class MainActivity : ComponentActivity() {
                     "settingsAbout" -> {
                         ChromeSection("App"){
                             ChromeRow("Default browser","Android system settings","settings"){safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))}}
-                            ChromeRow("Version","0.8.13","info",enabled=false){}
+                            ChromeRow("Version","0.8.15","info",enabled=false){}
                         }
                     }
                     "shortcuts" -> {
@@ -1239,17 +1395,39 @@ class MainActivity : ComponentActivity() {
                         Button(onClick={safe{val result=NativeCore.call("filter_set","profile" to profile,"rules" to entry) as JSONObject;updateBlocker();notifyUser("Saved; skipped "+result.optInt("skipped")+" unsupported rules");panel="settingsPrivacy";entry=""}}){Text("Save rules")}
                     }
                     "downloads" -> {
-                        TextButton(onClick={safe{openRecords("downloads")}}){Text("Refresh")}
-                        records.forEach{item->
-                            Text(item.getString("name"),style=MaterialTheme.typography.titleMedium)
-                            Text(item.optString("status")+" · "+(item.optLong("received")/1024)+" KB")
-                            if(item.optString("status")=="In progress")TextButton(onClick={Downloads.cancel(item.getLong("id"))}){Text("Cancel")}
-                            if(item.optBoolean("can_resume")&&item.optString("status")=="In progress")TextButton(onClick={Downloads.pause(item.getLong("id"))}){Text("Pause")}
-                            if(item.optBoolean("can_resume")&&item.optString("status") in listOf("Paused","Interrupted","Failed"))TextButton(onClick={safe{Downloads.resume(this@MainActivity,profile,item.getLong("id")){safe{openRecords("downloads")}};openRecords("downloads")}}){Text("Resume")}
-                            if(item.optString("status")=="Completed")TextButton(onClick={safe{Downloads.share(this@MainActivity,item.getString("path"))}}){Text("Share / save")}
-                            if(selected?.privateMode!=true&&item.optString("status")!="In progress")TextButton(onClick={safe{Downloads.remove(this@MainActivity,profile,item.getLong("id"));openRecords("downloads")}}){Text("Remove record")}
+                        val privateMode=selected?.privateMode==true
+                        val owner=profile
+                        LaunchedEffect(owner,privateMode){
+                            while(true){
+                                safe{val fresh=Downloads.list(owner,privateMode);if(fresh.map{it.toString()}!=records.map{it.toString()})records=fresh}
+                                delay(if(Downloads.active())750L else 2000L)
+                            }
                         }
-                        if(records.isEmpty())Text("No downloads")
+                        if(records.isEmpty())Text("No downloads",style=MaterialTheme.typography.bodyMedium)
+                        records.forEach{item->key(item.getLong("id")){
+                            val state=item.optString("status");val received=item.optLong("received");val total=item.optLong("total")
+                            val progress=if(total>0)(received.toFloat()/total).coerceIn(0f,1f) else 0f
+                            Surface(shape=RoundedCornerShape(24.dp),color=MaterialTheme.colorScheme.surfaceContainer,modifier=Modifier.fillMaxWidth().animateContentSize()){
+                                Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                                    Text(item.getString("name"),style=MaterialTheme.typography.titleMedium)
+                                    Text(state+" · "+android.text.format.Formatter.formatFileSize(this@MainActivity,received)+(if(total>0)" / "+android.text.format.Formatter.formatFileSize(this@MainActivity,total) else ""),style=MaterialTheme.typography.bodySmall)
+                                    if(state=="In progress"){
+                                        if(total>0)LinearProgressIndicator(progress={progress},modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    }
+                                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                                        if(state=="In progress")TextButton(onClick={Downloads.cancel(item.getLong("id"))}){Text("Cancel")}
+                                        if(item.optBoolean("can_resume")&&state=="In progress")TextButton(onClick={Downloads.pause(item.getLong("id"))}){Text("Pause")}
+                                        if(item.optBoolean("can_resume")&&state in listOf("Paused","Interrupted","Failed"))TextButton(onClick={safe{Downloads.resume(this@MainActivity,owner,item.getLong("id")){if(!isDestroyed&&panel=="downloads"&&profile==owner)safe{openRecords("downloads")}};openRecords("downloads")}}){Text("Resume")}
+                                        if(state=="Completed"){
+                                            TextButton(onClick={safe{Downloads.open(this@MainActivity,item.getString("path"))}}){Text("Open")}
+                                            TextButton(onClick={safe{saveDownload(item)}}){Text("Save")}
+                                            TextButton(onClick={safe{Downloads.share(this@MainActivity,item.getString("path"))}}){Text("Share")}
+                                        }
+                                        if(!privateMode&&state!="In progress")TextButton(onClick={safe{Downloads.remove(this@MainActivity,owner,item.getLong("id"));openRecords("downloads")}}){Text("Remove")}
+                                    }
+                                }
+                            }
+                        }}
                     }
                     else -> {
                         if(panel=="history") TextButton(onClick={safe{NativeCore.call("clear_history","profile" to profile);openRecords("history")}}){Text("Clear history")}
@@ -1269,44 +1447,78 @@ class MainActivity : ComponentActivity() {
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
+    // The strip is driven by durable workspace order, not the current profile's
+    // local tabs. Live sessions supply fresh captions without database polling.
+    @Composable private fun GlobalTabStrip(){
+        val live=allLive().associateBy{it.owner to it.id}
+        val rows=globalTabRows+tabs.filter{it.privateMode}.map{
+            JSONObject().put("id",it.id).put("profile",it.owner).put("private",true)
+        }
+        val state=rememberLazyListState()
+        val currentId=selected?.id
+        val currentOwner=profile
+        LaunchedEffect(currentOwner,currentId,rows.size){
+            val index=rows.indexOfFirst{it.getLong("profile")==currentOwner&&it.getLong("id")==currentId}
+            if(index>=0&&state.layoutInfo.visibleItemsInfo.none{it.index==index})state.animateScrollToItem(index)
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=4.dp).mooncellEnter(Unit),verticalAlignment=Alignment.CenterVertically){
+            ChromeButton("profile","Manage profiles",{refreshProfiles();panel="profiles"},modifier=Modifier.size(42.dp))
+            LazyRow(state=state,modifier=Modifier.weight(1f).heightIn(min=48.dp).selectableGroup(),horizontalArrangement=Arrangement.spacedBy(4.dp),verticalAlignment=Alignment.CenterVertically,contentPadding=PaddingValues(horizontal=2.dp)){
+                items(rows,key={row->"${row.getLong("profile")}:${row.getLong("id")}:${row.optBoolean("private")}"}){row->
+                    val owner=row.getLong("profile")
+                    val id=row.getLong("id")
+                    val privateMode=row.optBoolean("private")
+                    val tab=live[owner to id]
+                    val name=profiles.firstOrNull{it.id==owner}?.name?:row.optString("profile_name","Profile")
+                    val url=tab?.pendingUrl?:tab?.url?:row.optString("url","about:blank")
+                    val title=tab?.security?.takeIf{it.isNotBlank()}?:(tab?.title?:row.optString("title")).ifBlank{if(url=="about:blank")"Start page" else url}
+                    val active=owner==currentOwner&&id==currentId
+                    val label=name+if(privateMode)" · Private" else ""
+                    val color by animateColorAsState(if(active)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,tween(150),label="active tab")
+                    val foreground=if(active)MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface
+                    Surface(shape=RoundedCornerShape(15.dp),color=color,modifier=Modifier.widthIn(min=84.dp,max=132.dp).heightIn(min=46.dp).selectable(selected=active,onClick={if(!active)safe{selectOverview(row)}},role=Role.Tab).semantics{contentDescription=(if(active)"Active tab, " else "Tab, ")+label+", "+title}){
+                        Column(Modifier.padding(horizontal=10.dp,vertical=5.dp),verticalArrangement=Arrangement.Center){
+                            Text(label,style=MaterialTheme.typography.labelLarge,color=foreground,fontWeight=if(active)FontWeight.SemiBold else FontWeight.Normal,maxLines=1,overflow=TextOverflow.Ellipsis)
+                            Text(title,style=MaterialTheme.typography.labelSmall,color=if(active)foreground else MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+            ChromeButton("reorder","All tabs",{safe{showOverview()}},modifier=Modifier.size(42.dp))
+            ChromeButton("add","New tab",{safe{requestNewTab()}},modifier=Modifier.size(42.dp))
+        }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
     @Composable private fun Browser() {
         BackHandler { if(switching||backupBusy)return@BackHandler; if(panel.isNotEmpty())dismissPanel() else if(overview)overview=false else if(selected?.back==true)selected?.session?.goBack() else finish() }
         LaunchedEffect(panel){if(panel.isEmpty())settingsContext=false}
-        val browserView=remember { movableContentOf {
-            val current=selected?.session
-            AndroidView(factory={FrameLayout(this@MainActivity)},modifier=Modifier.fillMaxSize(),update={host->
-                if(host.getChildAt(0)!==current){host.removeAllViews();if(current!=null){(current.parent as? ViewGroup)?.removeView(current);host.addView(current,FrameLayout.LayoutParams(-1,-1))}}
-            },onRelease={it.removeAllViews()})
-        } }
-        val fullPanel=panel.isNotEmpty()&&panel!="menu"&&panel!="chooseProfile"&&panel!="rename"&&panel!="homepage"&&panel!="tabmeta"
+        val fullPanel=panel.isNotEmpty()&&panel!="menu"&&panel!="chooseProfile"&&panel!="homepage"&&panel!="tabmeta"
+        val covered=fullPanel||overview
+        val transition=remember{Animatable(0f)}
+        LaunchedEffect(profile,selected?.id){transition.snapTo(.14f);transition.animateTo(0f,tween(190))}
+        val focusManager=LocalFocusManager.current
+        LaunchedEffect(covered){if(covered)focusManager.clearFocus()}
         Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface){
-            if(fullPanel){
-                Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)){
-                    Row(Modifier.fillMaxWidth().padding(horizontal=8.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
-                        ChromeButton("back","Back",{dismissPanel()},enabled=!backupBusy)
-                        Text(panelTitle(),style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f).padding(start=6.dp))
-                        ChromeButton("close","Close page",{clearWorkspacePreview();panel="";settingsContext=false;entry="";backupPassword="";remoteToken=""},enabled=!backupBusy)
-                    }
-                    key(panel){Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=10.dp).mooncellEnter(panel),verticalArrangement=Arrangement.spacedBy(18.dp)){PanelContent();Spacer(Modifier.height(12.dp))}}
-                }
-            }else if(overview)TabOverview()
-            else Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)){
-                Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically){
-                    Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer,modifier=Modifier.clickable{refreshProfiles();panel="profiles"}){
-                        Row(Modifier.padding(horizontal=11.dp,vertical=7.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
-                            Icon(chromeIcon(if(selected?.privateMode==true)"privacy" else "profile"),null,Modifier.size(15.dp))
-                            Text(profileName+if(selected?.privateMode==true)" · Private" else "",style=MaterialTheme.typography.labelMedium,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.widthIn(max=158.dp))
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    if(selected?.security?.isNotBlank()==true&&selected?.url!="about:blank")Text(selected!!.security,style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.widthIn(max=110.dp))
-                    ChromeButton("add","New tab",{safe{requestNewTab()}})
-                }
+          Box(Modifier.fillMaxSize()){
+            Column(Modifier.fillMaxSize().then(if(covered)Modifier.clearAndSetSemantics{} else Modifier).windowInsetsPadding(WindowInsets.safeDrawing)){
+                GlobalTabStrip()
                 if(settings.optString("toolbar","bottom")=="top")AddressBar()
-                if(selected?.loading==true)LinearProgressIndicator(Modifier.fillMaxWidth())
+                AnimatedVisibility(selected?.loading==true,enter=fadeIn(tween(120)),exit=fadeOut(tween(160))){LinearProgressIndicator(Modifier.fillMaxWidth())}
                 Box(Modifier.weight(1f).fillMaxWidth()){
                     val tab=selected
-                    if(tab?.session!=null)browserView()
+                    // Retained pages stay attached to one host across profile changes.
+                    // Only the selected page is visible and touchable.
+                    val retained=allLive().mapNotNull{it.session}.distinct()
+                    val current=if(covered||(tab?.url=="about:blank"&&tab?.pendingUrl==null))null else tab?.session
+                    AndroidView(factory={FrameLayout(this@MainActivity)},modifier=Modifier.fillMaxSize(),update={host->
+                        for(i in host.childCount-1 downTo 0){val child=host.getChildAt(i);if(retained.none{it===child})host.removeViewAt(i)}
+                        retained.forEach{view->
+                            if(view.parent!==host){(view.parent as? ViewGroup)?.removeView(view);host.addView(view,FrameLayout.LayoutParams(-1,-1))}
+                            val visibility=if(view===current)android.view.View.VISIBLE else android.view.View.INVISIBLE
+                            if(view.visibility!=visibility)view.visibility=visibility
+                        }
+                    },onRelease={it.removeAllViews()})
                     val target=tab?.pendingUrl?:tab?.url
                     if(target=="about:blank")StartPage()
                     else if(tab!=null&&tab.session==null){
@@ -1314,7 +1526,7 @@ class MainActivity : ComponentActivity() {
                             Text(providerError.ifBlank{"Page is not loaded."})
                             Button(onClick={checkedProvider=false;providerError="";safe{select(tab)}}){Text("Retry")}
                         }
-                    }else if(tab!=null&&!tab.hasPaint){
+                    }else if(tab!=null&&!tab.hasPaint&&!covered){
                         val preview=remember(profile,tab.id,target,previewRevision){if(tab.privateMode)null else ProfilePreview.read(this@MainActivity,profile,tab.id,target.orEmpty())}
                         Surface(Modifier.fillMaxSize().pointerInput(Unit){
                             awaitPointerEventScope{while(true){awaitPointerEvent().changes.forEach{it.consume()}}}
@@ -1329,9 +1541,23 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                    if(!covered&&transition.value>0f){
+                        Box(Modifier.matchParentSize().graphicsLayer{alpha=transition.value}.background(MaterialTheme.colorScheme.surface))
+                    }
                 }
                 if(settings.optString("toolbar","bottom")!="top")AddressBar()
             }
+            if(covered)Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface){
+                if(fullPanel)Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)){
+                    Row(Modifier.fillMaxWidth().padding(horizontal=8.dp,vertical=8.dp).mooncellEnter(panel),verticalAlignment=Alignment.CenterVertically){
+                        ChromeButton("back","Back",{dismissPanel()},enabled=!backupBusy)
+                        Text(panelTitle(),style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f).padding(start=6.dp))
+                        ChromeButton("close","Close page",{clearWorkspacePreview();panel="";settingsContext=false;entry="";backupPassword="";remoteToken=""},enabled=!backupBusy)
+                    }
+                    key(panel){Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=10.dp).mooncellEnter(panel),verticalArrangement=Arrangement.spacedBy(18.dp)){PanelContent();Spacer(Modifier.height(12.dp))}}
+                }else TabOverview()
+            }
+          }
         }
         if(panel=="menu")BrowserMenu()
         if(panel=="chooseProfile"){
@@ -1350,6 +1576,6 @@ class MainActivity : ComponentActivity() {
                 confirmButton={Button(onClick={browserPrompt=null;prompt.accept()}){Text(prompt.positive)}},
                 dismissButton={TextButton(onClick={browserPrompt=null;prompt.deny()}){Text(prompt.negative)}})
         }
-        if(panel in listOf("rename","homepage","tabmeta"))AlertDialog(onDismissRequest={dismissPanel()},shape=RoundedCornerShape(30.dp),title={Text(panelTitle())},text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)){PanelContent()}},confirmButton={TextButton(onClick={dismissPanel()}){Text("Done")}})
+        if(panel in listOf("homepage","tabmeta"))AlertDialog(onDismissRequest={dismissPanel()},shape=RoundedCornerShape(30.dp),title={Text(panelTitle())},text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)){PanelContent()}},confirmButton={TextButton(onClick={dismissPanel()}){Text("Done")}})
     }
 }

@@ -13,9 +13,10 @@ fn open(path: &str) -> Result<Connection> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     // Schema is installed once per database, not on every address/title event.
     let installed:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
-    if installed>=2{return Ok(db)}
+    if installed>=3{return Ok(db)}
     db.execute_batch("PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS profile_order(profile INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,position INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS tabs(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '', visited INTEGER NOT NULL DEFAULT (unixepoch()));
         CREATE TABLE IF NOT EXISTS bookmarks(id INTEGER PRIMARY KEY AUTOINCREMENT,profile INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',UNIQUE(profile,url));
@@ -38,7 +39,7 @@ fn open(path: &str) -> Result<Connection> {
     if version<1 {
         db.execute_batch("BEGIN IMMEDIATE; DROP TABLE IF EXISTS sync_pending; DROP TABLE IF EXISTS sync_state; PRAGMA user_version=1; COMMIT;")?;
     }
-    db.pragma_update(None,"user_version",2)?;
+    db.pragma_update(None,"user_version",3)?;
     Ok(db)
 }
 fn str_arg<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -170,10 +171,31 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
             Ok(row.unwrap_or(json!({"profile":0,"id":0})))
         }
         "profiles" => {
-            let mut s = db.prepare("SELECT id,name FROM profiles ORDER BY id")?;
+            let mut s = db.prepare("SELECT p.id,p.name FROM profiles p LEFT JOIN profile_order o ON o.profile=p.id ORDER BY o.position IS NULL,o.position,p.id")?;
             let values = s.query_map([], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!(values))
         }
+        "reorder_profiles" => {
+            let order=v["ids"].as_array().ok_or("Missing profile order")?;
+            let tx=db.unchecked_transaction()?;
+            let existing:std::collections::HashSet<i64>={
+                let mut query=tx.prepare("SELECT id FROM profiles")?;
+                let result=query.query_map([],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<_>>()?;
+                result
+            };
+            let mut ids=std::collections::HashSet::new();
+            if order.len()!=existing.len(){return Err("Profile list changed; retry reorder".into());}
+            for entry in order {
+                let id=entry.as_i64().ok_or("Invalid profile ID")?;
+                if !existing.contains(&id)||!ids.insert(id){return Err("Invalid or duplicate profile ID".into());}
+            }
+            tx.execute("DELETE FROM profile_order",[])?;
+            {
+                let mut insert=tx.prepare("INSERT INTO profile_order(profile,position) VALUES(?,?)")?;
+                for (position,entry) in order.iter().enumerate(){insert.execute(params![entry.as_i64().unwrap(),position as i64])?;}
+            }
+            tx.commit()?;Ok(json!(true))
+        },
         "create_profile" => {
             let name = str_arg(v,"name")?.trim();
             if name.is_empty() || name.chars().count()>64 { return Err("Profile name must be 1–64 characters".into()); }
@@ -221,6 +243,9 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                 "download_add" => {
                     db.execute("INSERT INTO downloads(profile,name,path,status,total) VALUES(?,?,?,'In progress',?)",params![p,str_arg(v,"name")?,str_arg(v,"path")?,v["total"].as_i64().unwrap_or(0).max(0)])?;
                     Ok(json!(db.last_insert_rowid()))
+                }
+                "download_metadata" => {
+                    db.execute("UPDATE downloads SET name=?,path=? WHERE profile=? AND id=? AND status='In progress'",params![str_arg(v,"name")?,str_arg(v,"path")?,p,int_arg(v,"id")?])?;Ok(json!(true))
                 }
                 "download_update" => {
                     db.execute("UPDATE downloads SET status=?,received=?,total=? WHERE profile=? AND id=?",params![str_arg(v,"status")?,int_arg(v,"received")?.max(0),int_arg(v,"total")?.max(0),p,int_arg(v,"id")?])?;Ok(json!(true))
@@ -417,8 +442,35 @@ mod tests {
         }
         let _=std::fs::remove_file(path);
     }
-    #[test] fn startup_migrates_v0_v1_databases_without_losing_profiles_or_tabs(){
-        for old_version in [0,1] {
+    #[test] fn profile_order_persists_without_changing_identity() {
+        let path=std::env::temp_dir().join(format!("mooncell-profiles-{}-{}.sqlite",std::process::id(),rand::random::<u64>()));
+        let (work,other);
+        {
+            let db=open(path.to_str().unwrap()).unwrap();
+            work=dispatch(&db,&json!({"op":"create_profile","name":"Work"})).unwrap();
+            other=dispatch(&db,&json!({"op":"create_profile","name":"Other"})).unwrap();
+            dispatch(&db,&json!({"op":"new_tab","profile":work,"url":"https://example.org","activate":true})).unwrap();
+            dispatch(&db,&json!({"op":"reorder_profiles","ids":[other,work,1]})).unwrap();
+            assert!(dispatch(&db,&json!({"op":"reorder_profiles","ids":[work,work,1]})).is_err());
+            assert!(dispatch(&db,&json!({"op":"reorder_profiles","ids":[work,1]})).is_err());
+            assert!(dispatch(&db,&json!({"op":"reorder_profiles","ids":[work,999,1]})).is_err());
+            assert!(dispatch(&db,&json!({"op":"delete_profile","profile":1})).is_err());
+        }
+        {
+            let db=open(path.to_str().unwrap()).unwrap();
+            let profiles=dispatch(&db,&json!({"op":"profiles"})).unwrap();
+            assert_eq!(profiles[0]["id"],other);assert_eq!(profiles[1]["id"],work);assert_eq!(profiles[2]["id"],1);
+            assert_eq!(dispatch(&db,&json!({"op":"workspace_selection"})).unwrap()["profile"],work);
+            let new=dispatch(&db,&json!({"op":"create_profile","name":"New"})).unwrap();
+            assert_eq!(dispatch(&db,&json!({"op":"profiles"})).unwrap()[3]["id"],new);
+            dispatch(&db,&json!({"op":"rename_profile","profile":work,"name":"Renamed"})).unwrap();
+            dispatch(&db,&json!({"op":"delete_profile","profile":other})).unwrap();
+            assert_eq!(dispatch(&db,&json!({"op":"profiles"})).unwrap()[0]["name"],"Renamed");
+        }
+        let _=std::fs::remove_file(path);
+    }
+    #[test] fn startup_migrates_v0_v1_v2_databases_without_losing_profiles_or_tabs(){
+        for old_version in [0,1,2] {
             let path=std::env::temp_dir().join(format!("mooncell-schema-{}-{}.sqlite",std::process::id(),rand::random::<u64>()));
             let filename=path.to_str().unwrap();
             {
@@ -436,7 +488,7 @@ mod tests {
             }
             {
                 let db=open(filename).unwrap();
-                assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),2);
+                assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),3);
                 assert_eq!(db.query_row("SELECT COUNT(*) FROM profiles",[],|r|r.get::<_,i64>(0)).unwrap(),2);
                 assert_eq!(db.query_row("SELECT name FROM profiles WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"Work");
                 assert_eq!(db.query_row("SELECT title FROM tabs WHERE id=10 AND profile=2",[],|r|r.get::<_,String>(0)).unwrap(),"Saved");

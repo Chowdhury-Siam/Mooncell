@@ -21,6 +21,8 @@ internal static class DirectDownloads
         public int Stop;
         public CancellationTokenSource Cancellation=new();
         public bool Resuming,CanResume;
+        public int Connections=4;public long LimitKiB;
+        public long Paced;public readonly System.Diagnostics.Stopwatch Watch=new();
     }
     private static readonly ConcurrentDictionary<long,Job> Jobs=new();
     internal static bool Active=>!Jobs.IsEmpty;
@@ -36,12 +38,18 @@ internal static class DirectDownloads
     internal static void PauseAll(){foreach(var id in Jobs.Keys)Stop(id,false);}
     private static string Root(long owner)=>Path.Combine(Core.Data,"downloads","profile-"+owner);
     private static Uri Link(string input){
-        if(!Uri.TryCreate(input.Trim(),UriKind.Absolute,out var uri)||(uri.Scheme!="https"&&uri.Scheme!="http")||!string.IsNullOrEmpty(uri.UserInfo))
+        if(input.Length>65536||!Uri.TryCreate(input.Trim(),UriKind.Absolute,out var uri)||(uri.Scheme!="https"&&uri.Scheme!="http")||!string.IsNullOrEmpty(uri.UserInfo))
             throw new InvalidOperationException("Enter a public HTTP or HTTPS file link.");
         return uri;
     }
-    private static string Name(Uri uri){
-        string name=Uri.UnescapeDataString(uri.Segments.LastOrDefault()??"download");
+    internal static bool ValidLink(string input){try{Link(input);return true;}catch{return false;}}
+    internal static string Host(string input){try{return Link(input).Host;}catch{return "Unknown host";}}
+    internal static string SuggestedName(string input){try{return Name(Link(input));}catch{return "";}}
+    private static string Name(Uri uri,string? custom=null){
+        string name=string.IsNullOrWhiteSpace(custom)?Uri.UnescapeDataString(uri.Segments.LastOrDefault()??"download"):custom;
+        return SafeName(name);
+    }
+    internal static string SafeName(string name){
         foreach(char c in Path.GetInvalidFileNameChars())name=name.Replace(c,'_');
         name=name.Trim().Trim('.');
         return string.IsNullOrWhiteSpace(name)?"download.bin":name[..Math.Min(name.Length,120)];
@@ -55,11 +63,35 @@ internal static class DirectDownloads
         catch{Jobs.TryRemove(j.Id,out _);j.Cancellation.Dispose();throw;}
         _=Task.Run(()=>Run(j));
     }
-    internal static void Start(long owner,string input){
-        var uri=Link(input);var name=Name(uri);var root=Root(owner);Directory.CreateDirectory(root);
+    private static (int Connections,long LimitKiB) Options(long owner){
+        var settings=Core.Call("settings",("profile",owner));
+        int count=int.TryParse(settings.GetProperty("download_connections").GetString(),out var n)?Math.Clamp(n,1,4):4;
+        long cap=long.TryParse(settings.GetProperty("download_limit_kib").GetString(),out var c)?Math.Clamp(c,0,102400):0;
+        return (cap>0?1:count,cap);
+    }
+    internal sealed record ProbeResult(string Url,long Size,string Mime,string Server,string Name);
+    internal static async Task<ProbeResult> Probe(string input,CancellationToken token){
+        var uri=Link(input);
+        for(int hop=0;hop<=10;hop++){
+            using var request=new HttpRequestMessage(HttpMethod.Head,uri);
+            request.Headers.TryAddWithoutValidation("Accept-Encoding","identity");
+            using var response=await Client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,token);
+            if((int)response.StatusCode is 301 or 302 or 303 or 307 or 308){
+                var location=response.Headers.Location??throw new IOException("Missing redirect.");
+                var next=Link(new Uri(uri,location).AbsoluteUri);
+                if(uri.Scheme=="https"&&next.Scheme!="https")throw new IOException("Unsafe download redirect.");
+                uri=next;continue;
+            }
+            if(!response.IsSuccessStatusCode)throw new IOException("Size check returned HTTP "+(int)response.StatusCode);
+            return new(uri.AbsoluteUri,Math.Max(0,response.Content.Headers.ContentLength??0),response.Content.Headers.ContentType?.ToString()??"",response.Headers.Server.ToString(),Name(uri));
+        }
+        throw new IOException("Too many redirects.");
+    }
+    internal static void Start(long owner,string input,string? customName=null,long sizeHint=0){
+        var uri=Link(input);var name=Name(uri,customName);var root=Root(owner);Directory.CreateDirectory(root);var options=Options(owner);
         var path=Path.Combine(root,Guid.NewGuid().ToString("N")+"-"+name);
-        var id=Core.Call("download_add",("profile",owner),("name",name),("path",path),("total",0L)).GetInt64();
-        Queue(new Job(owner,id,path,path+".part",uri));
+        var id=Core.Call("download_add",("profile",owner),("name",name),("path",path),("total",Math.Max(0,sizeHint)),("source",uri.AbsoluteUri),("connections",options.Connections),("limit_kib",options.LimitKiB)).GetInt64();
+        Queue(new Job(owner,id,path,path+".part",uri){Connections=options.Connections,LimitKiB=options.LimitKiB,Total=Math.Max(0,sizeHint)});
     }
     private static bool IsManaged(long owner,string path)=>Path.GetFullPath(path).StartsWith(Path.GetFullPath(Root(owner))+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase);
     internal static void Resume(long owner,long id){
@@ -71,7 +103,8 @@ internal static class DirectDownloads
         var uri=Link(info.GetProperty("url").GetString()!);var etag=info.GetProperty("etag").GetString()!;
         var total=info.GetProperty("total").GetInt64();var offset=new FileInfo(partial).Length;
         if(uri.Scheme!="https"||!DownloadRanges.Strong(etag)||offset>total||total<=0)throw new InvalidOperationException("Download cannot be resumed safely.");
-        Queue(new Job(owner,id,target,partial,uri){Total=total,Received=offset,Etag=etag,Resuming=true,CanResume=true});
+        var options=Options(owner);Core.Call("download_limits_set",("profile",owner),("id",id),("connections",options.Connections),("limit_kib",options.LimitKiB));
+        Queue(new Job(owner,id,target,partial,uri){Total=total,Received=offset,Etag=etag,Resuming=true,CanResume=true,Connections=options.Connections,LimitKiB=options.LimitKiB});
     }
     internal static void Remove(long owner,long id){
         if(Contains(id))throw new InvalidOperationException("Cancel the transfer first.");
@@ -128,34 +161,40 @@ internal static class DirectDownloads
             return bytes;
         }finally{RangeSlots.Release();}
     }
+    private static async Task Pace(Job j,int bytes,CancellationToken token){
+        if(j.LimitKiB<=0)return;
+        j.Paced+=bytes;
+        double remaining=j.Paced*1000d/(j.LimitKiB*1024)-j.Watch.Elapsed.TotalMilliseconds;
+        if(remaining>0)await Task.Delay(TimeSpan.FromMilliseconds(remaining),token);
+    }
     private static async Task Ranges(Job j,Stream output,CancellationToken token){
         while(j.Received<j.Total){
             token.ThrowIfCancellationRequested();
-            var tasks=DownloadRanges.Batch(j.Received,j.Total).Select(range=>Range(j,range.Start,range.End,token)).ToArray();
+            var tasks=DownloadRanges.Batch(j.Received,j.Total,j.Connections,j.LimitKiB>0?(int)Math.Clamp(j.LimitKiB*1024,1024,65536):DownloadRanges.Chunk).Select(range=>Range(j,range.Start,range.End,token)).ToArray();
             var buffers=await Task.WhenAll(tasks); // never commit a batch with a failed/invalid response
             foreach(var bytes in buffers){
                 // Once a validated buffer begins writing, finish it without cancellation;
                 // the subsequent prefix is always valid even if pause arrives mid-write.
                 token.ThrowIfCancellationRequested();await output.WriteAsync(bytes.AsMemory(),CancellationToken.None);
-                j.Received+=bytes.Length;Update(j,"In progress");
+                j.Received+=bytes.Length;Update(j,"In progress");await Pace(j,bytes.Length,token);
             }
         }
     }
     private static async Task Sequential(Job j,HttpResponseMessage response,Stream output,CancellationToken token){
         await using var input=await response.Content.ReadAsStreamAsync(token);
-        var buffer=new byte[64*1024];long last=j.Received;var watch=System.Diagnostics.Stopwatch.StartNew();
+        var buffer=new byte[j.LimitKiB>0?(int)Math.Clamp(j.LimitKiB*1024,1024,65536):64*1024];long last=j.Received;var watch=System.Diagnostics.Stopwatch.StartNew();
         while(true){
             using var readTimeout=CancellationTokenSource.CreateLinkedTokenSource(token);readTimeout.CancelAfter(TimeSpan.FromSeconds(30));
             int n=await input.ReadAsync(buffer.AsMemory(),readTimeout.Token);if(n==0)break;
             if(j.Total>0&&n>j.Total-j.Received)throw new IOException("Server sent more data than expected.");
-            await output.WriteAsync(buffer.AsMemory(0,n),CancellationToken.None);j.Received+=n;
+            await output.WriteAsync(buffer.AsMemory(0,n),CancellationToken.None);j.Received+=n;await Pace(j,n,token);
             if(j.Received-last>=1024*1024||watch.ElapsedMilliseconds>=750){Update(j,"In progress");last=j.Received;watch.Restart();}
         }
     }
     private static async Task Run(Job j){
         bool acquired=false;var token=j.Cancellation.Token;
         try{
-            await Slots.WaitAsync(token);acquired=true;
+            await Slots.WaitAsync(token);acquired=true;j.Watch.Restart();
             Update(j,"In progress");
             if(j.Resuming){
                 await using var output=new FileStream(j.Partial,FileMode.Append,FileAccess.Write,FileShare.None,65536,true);
@@ -163,6 +202,7 @@ internal static class DirectDownloads
             }else{
                 using var response=await Open(j,token);
                 j.Total=response.Content.Headers.ContentLength??0;
+                Core.Call("download_details_set",("profile",j.Owner),("id",j.Id),("final_url",j.Link.AbsoluteUri),("mime",response.Content.Headers.ContentType?.ToString()??""),("server",response.Headers.Server.ToString()));
                 j.Etag=response.Headers.ETag?.ToString();
                 if(j.Link.Scheme=="https"&&j.Total>0&&DownloadRanges.Strong(j.Etag)&&response.Headers.AcceptRanges.Contains("bytes",StringComparer.OrdinalIgnoreCase)){
                     Core.Call("download_resume_set",("profile",j.Owner),("id",j.Id),("url",j.Link.AbsoluteUri),("etag",j.Etag!),("partial",j.Partial));
@@ -171,7 +211,7 @@ internal static class DirectDownloads
                 Update(j,"In progress");
                 await using var output=new FileStream(j.Partial,FileMode.CreateNew,FileAccess.Write,FileShare.None,65536,true);
                 bool accelerated=false;
-                if(j.CanResume&&j.Total>=8L*1024*1024){
+                if(j.CanResume&&j.Connections>1&&j.Total>=8L*1024*1024){
                     try{await Ranges(j,output,token);accelerated=true;}
                     catch when(j.Received==0&&!token.IsCancellationRequested){output.SetLength(0);output.Position=0;}
                 }
@@ -180,7 +220,7 @@ internal static class DirectDownloads
             token.ThrowIfCancellationRequested();
             if(j.Total>0&&j.Received!=j.Total)throw new IOException("Incomplete download.");
             File.Move(j.Partial,j.Target); // unique managed target; never overwrite user files
-            ClearResume(j);Update(j,"Completed");
+            if(j.Total==0)j.Total=j.Received;ClearResume(j);Update(j,"Completed");
         }catch{
             try{
                 if(j.Stop==2){DeletePartial(j);ClearResume(j);Update(j,"Cancelled");}

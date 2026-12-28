@@ -7,7 +7,7 @@ source = (ROOT / "core/src/lib.rs").read_text()
 connection_sql = re.search(r'db.execute_batch\("(PRAGMA foreign_keys=ON;[^"]+)"\)\?;', source).group(1)
 schema_sql = re.search(r'db.execute_batch\("(PRAGMA journal_mode=WAL;\s*CREATE TABLE IF NOT EXISTS profiles[^"]+)"\)\?;', source, re.S).group(1)
 schema = connection_sql + "\n" + schema_sql
-global_query = re.search(r'fn all_tabs.*?db.prepare\("([^"]+)"\)', source, re.S).group(1)
+global_query = re.search(r'fn all_tabs.*?db.prepare(?:_cached)?\("([^"]+)"\)', source, re.S).group(1)
 selection_sql = re.search(r'fn select_workspace.*?db.execute\("([^"]+)"', source, re.S).group(1)
 workspace_sql = re.search(r'fn select_workspace.*?db.execute\("INSERT INTO workspace_selection([^"]+)"',source,re.S).group(1)
 workspace_sql = "INSERT INTO workspace_selection" + workspace_sql
@@ -43,7 +43,7 @@ def main():
         # Match the Rust v3 completion marker after the idempotent migration.
         version = int(re.search(r'db.pragma_update\(None,"user_version",(\d+)\)\?;',source).group(1))
         db.execute(f"PRAGMA user_version={version}")
-        assert db.execute("PRAGMA user_version").fetchone()==(3,)
+        assert db.execute("PRAGMA user_version").fetchone()==(4,)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('sync_state','sync_pending')").fetchall()
         assert db.execute("SELECT url FROM tabs WHERE id=?",(t,)).fetchone()==("https://example.org/",)
         assert db.execute("SELECT name FROM profiles WHERE id=2").fetchone()==("Work",)
@@ -67,12 +67,31 @@ def main():
         assert db.execute("SELECT count(*) FROM shortcuts WHERE profile=1").fetchone()==(1,)
         assert select(db,1,t)
         assert not select(db,2,t)
+        with db:
+            db.execute("INSERT INTO bookmarks(profile,url,title) VALUES(1,'https://example.org','Saved')")
+            db.execute("INSERT INTO history(profile,url,title) VALUES(1,'https://example.org','Visited')")
+            db.execute("INSERT INTO preferences(profile,key,value) VALUES(1,'theme','dark')")
+            db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(1,'saved.txt','/saved.txt','Complete')")
+            db.execute("INSERT INTO app_lock(singleton,salt,digest) VALUES(1,?,?)",(b'test-salt',b'test-digest'))
         db.close()
         process=multiprocessing.Process(target=abrupt,args=(path,))
         process.start();process.join(10)
         assert process.exitcode==0, process.exitcode
         db=sqlite3.connect(path)
         db.executescript(schema)
+        assert db.execute("SELECT title FROM bookmarks WHERE profile=1").fetchall()==[("Saved",)]
+        assert db.execute("SELECT title FROM history WHERE profile=1").fetchall()==[("Visited",)]
+        assert db.execute("SELECT value FROM preferences WHERE profile=1 AND key='theme'").fetchone()==("dark",)
+        assert db.execute("SELECT name FROM downloads WHERE profile=1").fetchall()==[("saved.txt",)]
+        with db:
+            db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(1,'queued.bin','/queued.bin','Queued')")
+            db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(2,'work.bin','/work.bin','Queued')")
+            recovery=re.search(r'"downloads_recover" => \{ db.execute\("([^"]+)"',source).group(1)
+            db.execute(recovery,(1,))
+        assert db.execute("SELECT status FROM downloads WHERE name='queued.bin'").fetchone()==("Interrupted",)
+        assert db.execute("SELECT status FROM downloads WHERE name='work.bin'").fetchone()==("Queued",)
+        assert db.execute("SELECT status FROM downloads WHERE name='saved.txt'").fetchone()==("Complete",)
+        assert db.execute("SELECT salt,digest FROM app_lock").fetchone()==(b'test-salt',b'test-digest')
         rows=db.execute(global_query).fetchall()
         assert len(rows)==2 and rows[0][2]=="Personal" and rows[1][2]=="Work"
         assert rows[1][3]=="https://example.com/new" and rows[1][-1]==1

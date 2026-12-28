@@ -14,6 +14,22 @@ If you have the private keystore that signed your existing installation, use tha
 
 The APK contains the certificate, not the private signing key. A different keystore cannot update an app signed by an unavailable original key. Before uninstalling, export and validate a password-protected complete backup from the currently installed Mooncell. Retain the backup outside its app-private storage. Reinstall the new permanently signed APK once, then restore. Some website sessions and device-bound data cannot be restored; see BACKUP.md. Do not use a signature-check bypass.
 
+### Recommended: one-time setup entirely in GitHub Actions
+
+No local Java or GitHub CLI is needed. Use this only when you do not have an existing signing key/configuration. First push this source (including the new workflow) to the repository's default branch.
+
+1. Create a short-lived **fine-grained personal access token** at Settings → Developer settings → Personal access tokens → Fine-grained tokens. Restrict it to the Mooncell repository; give the repository permissions **Secrets: Read and write** and **Variables: Read and write**. The normal workflow token cannot configure these secrets.
+2. In the Mooncell repository, open Settings → Secrets and variables → Actions → Secrets. Add:
+   - `ANDROID_BOOTSTRAP_TOKEN`: the temporary PAT.
+   - `ANDROID_BOOTSTRAP_PASSWORD`: a strong randomly generated password **at least 32 characters long**. Save this password in your password manager before running the workflow. It protects the keystore backup.
+3. Open Actions → **Setup Android Signing** → Run workflow. Select the default branch and check the confirmation that you need a new signing key.
+4. Wait for completion. The workflow generates the PKCS12 key, verifies its certificate, stores the four permanent signing secrets, pins the certificate SHA-256 in the repository variable, and removes the two temporary bootstrap secrets. It refuses to overwrite an existing signing identity or partial configuration.
+5. Download the **Mooncell-encrypted-signing-backup** artifact before its three-day retention expires. Store the password-protected `mooncell-release.p12` and its password separately in secure private storage; delete the artifact after downloading. Repository readers may be able to download the encrypted artifact, so a strong random password is essential. No unencrypted private key or password is uploaded.
+6. Revoke the temporary PAT in your GitHub account. Delete the temporary secrets manually if the workflow reported that their deletion failed.
+7. Run **Build Mooncell** on main. Install the signed release APK, not the debug artifact.
+
+If the setup fails after writing any permanent secret, do not delete the existing configuration and generate a different key. Use the downloaded encrypted keystore from that run to complete the four permanent secrets and fingerprint manually (or use the local PowerShell helper). Original signing identity is essential for in-place updates. If you have an original signing key, configure it using the manual or local instructions instead of running this new-key workflow.
+
 ### One-time setup on Windows
 
 Run from the extracted source folder with PowerShell 7, a JDK (keytool on PATH), and GitHub CLI (gh auth login). The script reads any existing certificate pin and refuses to replace it with a different key.

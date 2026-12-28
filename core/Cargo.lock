@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "browser_core"
-version = "0.8.15"
+version = "0.8.16"
 dependencies = [
  "adblock",
  "aes-gcm",

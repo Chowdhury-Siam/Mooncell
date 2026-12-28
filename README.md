@@ -1,4 +1,4 @@
-# Mooncell v0.8.13
+# Mooncell v0.8.15
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,21 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.15 — Global tab strip
+
+- Replaces the numeric tab counter with individually selectable tab chips across all profiles on Android and Windows.
+- Shows the profile name first and the page title second, including multiple tabs from the same profile. Tap a chip to open that exact tab and switch its profile automatically.
+- Follows the saved workspace order, highlights the selected tab, scrolls horizontally when needed, and keeps the full tab overview and profile-management controls accessible. Existing private browsing switch restrictions remain.
+- No engine, database or dependency changes relative to v0.8.14.
+
+## v0.8.14 — Profile organization, global tabs and live browsing
+
+- Drag profile handles on Android; long-press a profile to rename or delete it, without switching profiles. Windows offers a context/overflow menu with move up/down. The protected default profile remains undeletable.
+- Save profile order across restarts and complete backups. Global tab count at the top opens the all-profiles overview; swipe the Android address bar left/right to walk regular tabs across profiles. Private tabs stay separate; existing private-mode/profile-switch safety restrictions still apply.
+- Keep a bounded pool of live pages, prioritize a recent page per profile, and avoid forced pausing during switches. Android or WebView can still reclaim or throttle background renderers.
+- Place Refresh to the right of the address, expand the Android browser menu immediately, and animate chrome, tab switches, selection and loading UI.
+- Android downloads follow checked HTTP(S) redirects with profile-scoped cookies, record transfers immediately, show live progress, and support Open, Save and Share. POST/blob-generated downloads are not implemented.
 
 ## v0.8.13 — WinUI publish resource repair
 

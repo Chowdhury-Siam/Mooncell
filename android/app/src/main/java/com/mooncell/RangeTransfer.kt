@@ -12,11 +12,11 @@ internal object RangeTransfer {
     private val pool=Executors.newFixedThreadPool(4)
     private const val CHUNK=2L*1024*1024
     fun eligible(total:Long)=total>=8L*1024*1024
-    internal fun batch(offset:Long,total:Long):List<LongRange>{
+    internal fun batch(offset:Long,total:Long,connections:Int=4):List<LongRange>{
         require(offset in 0..total)
         var position=offset
         return buildList{
-            while(position<total&&size<4){val size=minOf(CHUNK,total-position);add(position..(position+size-1));position+=size}
+            while(position<total&&size<connections.coerceIn(1,4)){val size=minOf(CHUNK,total-position);add(position..(position+size-1));position+=size}
         }
     }
     private fun fetch(url:URL,etag:String,total:Long,start:Long,end:Long,stopped:()->Boolean):ByteArray{
@@ -36,11 +36,11 @@ internal object RangeTransfer {
             return bytes
         }finally{c.disconnect()}
     }
-    fun download(url:URL,etag:String,total:Long,offset:Long,output:OutputStream,stopped:()->Boolean,committed:(Long)->Unit){
+    fun download(url:URL,etag:String,total:Long,offset:Long,output:OutputStream,connections:Int,stopped:()->Boolean,committed:(Long)->Unit){
         require(url.protocol=="https"&&url.userInfo==null&&etag.startsWith('"')&&etag.endsWith('"')&&offset in 0..total)
         var position=offset
         while(position<total&&!stopped()){
-            val futures=batch(position,total).map{range->pool.submit(Callable{fetch(url,etag,total,range.first,range.last,stopped)})}
+            val futures=batch(position,total,connections).map{range->pool.submit(Callable{fetch(url,etag,total,range.first,range.last,stopped)})}
             try{
                 for(future in futures){
                     if(stopped())break

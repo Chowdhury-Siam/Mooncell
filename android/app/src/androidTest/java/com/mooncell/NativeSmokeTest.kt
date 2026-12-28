@@ -18,6 +18,8 @@ class NativeSmokeTest {
         val total=10L*1024*1024+31
         val batch=RangeTransfer.batch(17,total)
         assertEquals(4,batch.size)
+        assertEquals(2,RangeTransfer.batch(0,total,2).size)
+        assertEquals(1,RangeTransfer.batch(0,total,1).size)
         assertEquals(17L,batch.first().first)
         assertTrue(batch.zipWithNext().all{(a,b)->a.last+1==b.first})
         val tail=RangeTransfer.batch(batch.last().last+1,total)
@@ -54,6 +56,7 @@ class NativeSmokeTest {
             assertEquals(listOf("$base/start","$base/file"),destinations)
             assertTrue(requests[0].contains("one=1"));assertFalse(requests[1].contains("one=1"));assertTrue(requests[1].contains("two=2"))
             assertTrue(runCatching{Downloads.openDownload("$base/bad",null,{null},{false})}.isFailure)
+            val metadata=Downloads.probe("$base/file");assertEquals(4L,metadata.size);assertEquals("$base/file",metadata.url);assertTrue(requests.last().startsWith("HEAD /file "));assertFalse(requests.last().contains("Cookie:",ignoreCase=true))
             assertTrue(runCatching{Downloads.openDownload("$base/file",null,{null},{true})}.isFailure)
         }finally{server.close();worker.join(3000)}
     }

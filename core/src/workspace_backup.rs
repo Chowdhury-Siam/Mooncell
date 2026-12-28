@@ -53,7 +53,7 @@ fn portable_url(value:&str)->bool{
 fn snapshot(db:&Connection,req:&Value)->Result<Value>{
     let selected=selection(req)?;
     let tx=db.unchecked_transaction()?;
-    let mut v=json!({"kind":MAGIC,"sections":SECTIONS.iter().filter(|s|selected.contains(**s)).collect::<Vec<_>>(),"profiles":rows(&tx,"SELECT id,name FROM profiles ORDER BY id")?});
+    let mut v=json!({"kind":MAGIC,"sections":SECTIONS.iter().filter(|s|selected.contains(**s)).collect::<Vec<_>>(),"profiles":rows(&tx,"SELECT p.id,p.name FROM profiles p LEFT JOIN profile_order o ON o.profile=p.id ORDER BY o.position IS NULL,o.position,p.id")?});
     for &(section,table,sql) in TABLES {if selected.contains(section){v[table]=rows(&tx,sql)?;}}
     if selected.contains("files"){
         let mut stmt=tx.prepare("SELECT id,path FROM downloads WHERE status='Completed'")?;
@@ -123,13 +123,26 @@ fn restore_snapshot(db:&Connection,v:&Value,req:&Value,created:&mut Vec<PathBuf>
     // to removing the pristine placeholder only after a known fresh installation.
     let remove_placeholder=fresh&&req["replace_empty"].as_bool().unwrap_or(false);
     if remove_placeholder{tx.execute("DELETE FROM profiles WHERE id=1",[])?;}
-    for p in arr(v,"profiles")?{
+    // Keep existing profiles first on merge, then append the imported visual order.
+    // Allocate imported identities in old ID order to preserve the protected default.
+    let existing=rows(&tx,"SELECT p.id FROM profiles p LEFT JOIN profile_order o ON o.profile=p.id ORDER BY o.position IS NULL,o.position,p.id")?;
+    let mut incoming=arr(v,"profiles")?.iter().collect::<Vec<_>>();
+    incoming.sort_by_key(|p|p[0].as_i64().unwrap_or_default());
+    for p in incoming{
         let name=string(p,1)?;let mut unique=name.to_string();let mut i=1;
         while tx.query_row("SELECT EXISTS(SELECT 1 FROM profiles WHERE name=?)",[&unique],|r|r.get::<_,bool>(0))?{
             let suffix=format!(" (restored {i})");unique=format!("{}{}",name.chars().take(64-suffix.chars().count()).collect::<String>(),suffix);i+=1;
         }
         tx.execute("INSERT INTO profiles(name) VALUES(?)",[unique])?;
         profiles.insert(num(p,0)?,tx.last_insert_rowid());
+    }
+    tx.execute("DELETE FROM profile_order",[])?;
+    let mut position=0i64;
+    for row in existing.as_array().ok_or("Invalid existing profiles")?{
+        tx.execute("INSERT INTO profile_order(profile,position) VALUES(?,?)",params![num(row,0)?,position])?;position+=1;
+    }
+    for row in arr(v,"profiles")?{
+        tx.execute("INSERT INTO profile_order(profile,position) VALUES(?,?)",params![mapped(&profiles,row,0)?,position])?;position+=1;
     }
     if has("tabs"){
         // Materialize the existing visual order before adding imported tabs.
@@ -224,6 +237,16 @@ mod tests{
         assert_eq!(dst.query_row("SELECT COUNT(*) FROM profiles",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         assert_eq!(dst.query_row("SELECT name FROM profiles",[],|r|r.get::<_,String>(0)).unwrap(),"My profile");
         drop(dst);fs::remove_dir_all(base).unwrap();
+    }
+    #[test] fn profile_order_roundtrip(){
+        let src=super::super::open(":memory:").unwrap();
+        src.execute_batch("INSERT INTO profiles(id,name) VALUES(2,'Work'),(3,'School'); INSERT INTO profile_order VALUES(3,0),(1,1),(2,2);").unwrap();
+        let snap=snapshot(&src,&json!({})).unwrap();
+        let dst=super::super::open(":memory:").unwrap();
+        restore_snapshot(&dst,&snap,&json!({"replace_empty":true}),&mut vec![]).unwrap();
+        let names=rows(&dst,"SELECT p.name FROM profiles p LEFT JOIN profile_order o ON o.profile=p.id ORDER BY o.position IS NULL,o.position,p.id").unwrap();
+        assert_eq!(names,json!([["School"],["Personal"],["Work"]]));
+        assert_eq!(dst.query_row("SELECT name FROM profiles ORDER BY id LIMIT 1",[],|r|r.get::<_,String>(0)).unwrap(),"Personal");
     }
     #[test] fn roundtrip_isolation_and_rollback(){
         let src=super::super::open(":memory:").unwrap();

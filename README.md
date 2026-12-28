@@ -1,4 +1,4 @@
-# Mooncell v0.8.16
+# Mooncell v0.8.19
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,27 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.19 — Native download manager
+
+- New compact Android and Windows download manager pages: search, status filters, transfer counters, live throughput estimates, progress and ETA, per-item controls and bulk pause/resume. Existing open/share/save or Windows file-folder actions remain available. Removing records does not delete completed downloads.
+- Add public direct HTTP(S) links to a two-transfer queue. Android keeps its existing website-download and foreground-service handling; Windows runs direct transfers separately while preserving the native WebView2 path for website authentication.
+- Public HTTPS downloads with a known size and strong ETag may use up to four parallel validated ranges, committed in order to preserve a contiguous partial file. Unsupported initial range requests fall back to ordinary streaming; interrupted valid prefixes can be resumed. No range requests forward website cookies. Private Android downloads retain temporary single-stream handling; Windows private website downloads retain their existing explicit save picker.
+- Regular download records and resumable partial files survive process termination; queued jobs that never started are marked interrupted rather than silently restarting unverified URLs. Resuming requires unchanged server validators. Native WebView2 operations may not be resumable after a process restart. Automatic scheduling, retrying arbitrary failed links and a configurable speed limiter are not yet provided.
+
+## v0.8.18 — Guided Windows extension installation
+
+- Windows Settings → Extensions guides users through official Chrome Web Store installation in desktop Chrome, then imports the selected installed extension into the current Mooncell profile. Store links can be passed directly to an installed Chrome executable. No third-party CRX download service is used.
+- Install unpacked extensions from a local folder or ZIP, with bounded extraction, path validation, a permissions preview and persistent app-managed copies. Existing installed extensions, action pages, and enable/disable/remove controls are retained.
+- Android Settings → Extensions explains why Android System WebView cannot run ordinary Chromium extensions, provides built-in content-blocking controls and describes the Windows alternative. No fake extension API or engine replacement.
+- WebView2 cannot guarantee compatibility with every Chrome extension, native action context, direct store installation or automatic updates; reimport updated files manually. Extension files are not included in portable backups.
+
+## v0.8.17 — App lock, responsiveness and session retention
+
+- Optional PIN/password app lock in Android and Windows Settings; lock on startup and lock manually (Android also locks when leaving the app). Stored separately from portable backups as a salted PBKDF2-HMAC-SHA256 verifier with failed-attempt throttling. This is an application access gate, not full-disk encryption or protection from an administrator/rooted device.
+- Reuse a bounded pool of SQLite connections, consolidate preference reads, avoid redundant tab/history writes and add an index for history title updates. Keep SQLite FULL durability and existing tab/profile isolation.
+- Reuse Windows tab strip controls, batch title-change refreshes, keep Android page host and animation work narrowly scoped, and decode tab preview images off the UI thread. Existing animations, previews, tab ordering, settings and browser engines remain.
+- Regular tabs and data remain durable on close/restart; temporary Android private downloads are isolated from regular files and removed when the private session ends or the next launch follows a force stop. Windows private records are cleared; files explicitly saved/exported by the user are not deleted. Live JavaScript, unsaved forms, and engine-only sessions cannot always be recovered after a process termination.
 
 ## v0.8.16 — Android update signing
 

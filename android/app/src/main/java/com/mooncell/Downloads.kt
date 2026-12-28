@@ -52,8 +52,50 @@ object Downloads {
     }
     fun list(profile:Long, privateMode:Boolean):List<JSONObject> =
         if(privateMode) privateRecords.values.sortedBy{it.optLong("id")} else NativeCore.list("downloads","profile" to profile)
-    private fun fileName(url:String,disposition:String?,mime:String?)=URLUtil.guessFileName(url,disposition,mime)
-        .replace(Regex("[^\\p{L}\\p{N} ._()\\-]"),"_").trim('.',' ').take(128).ifBlank{"download"}
+    fun safeName(name:String)=name.replace(Regex("[^\\p{L}\\p{N} ._()\\-]"),"_").trim('.',' ').take(128).ifBlank{"download"}
+    fun fileName(url:String,disposition:String?,mime:String?)=safeName(URLUtil.guessFileName(url,disposition,mime))
+    fun validLink(input:String):Boolean=runCatching{val url=URL(input);input.length<=65536&&url.protocol in listOf("http","https")&&url.userInfo==null&&url.host.isNotBlank()}.getOrDefault(false)
+    fun host(input:String)=runCatching{URL(input).host}.getOrDefault("").ifBlank{"Unknown host"}
+    data class Options(val connections:Int=4,val limitKiB:Long=0)
+    private fun options(profile:Long):Options{
+        val settings=NativeCore.call("settings","profile" to profile) as JSONObject
+        return Options(settings.optString("download_connections","4").toIntOrNull()?.coerceIn(1,4)?:4,settings.optString("download_limit_kib","0").toLongOrNull()?.coerceIn(0,102400)?:0)
+    }
+    data class Probe(val url:String,val size:Long,val mime:String,val server:String,val name:String)
+    // Only an explicit public-link preview uses HEAD. No cookies or body are fetched.
+    fun probe(input:String):Probe{
+        require(validLink(input)){"Enter a valid HTTP(S) file URL"}
+        var url=URL(input)
+        repeat(11){hop->
+            val c=(url.openConnection() as HttpURLConnection).apply{requestMethod="HEAD";instanceFollowRedirects=false;connectTimeout=10000;readTimeout=10000;setRequestProperty("Accept-Encoding","identity")}
+            try{
+                val status=c.responseCode
+                if(status in listOf(301,302,303,307,308)){
+                    require(hop<10){"Too many redirects"}
+                    val next=URL(url,c.getHeaderField("Location")?:error("Missing redirect"))
+                    require(validLink(next.toString())&&!(url.protocol=="https"&&next.protocol!="https")){"Unsafe redirect"}
+                    url=next
+                }else{
+                    require(status in 200..299){"Size check returned HTTP $status"}
+                    return Probe(url.toString(),c.getHeaderField("Content-Length")?.toLongOrNull()?.coerceAtLeast(0)?:0,c.contentType.orEmpty(),c.getHeaderField("Server").orEmpty().take(300),fileName(url.toString(),c.getHeaderField("Content-Disposition"),c.contentType))
+                }
+            }finally{c.disconnect()}
+        }
+        error("Too many redirects")
+    }
+    private fun bufferSize(capKiB:Long)=if(capKiB>0)minOf(64L*1024,capKiB*1024).toInt().coerceAtLeast(1024) else 64*1024
+    private class RateGate(private val capKiB:Long){
+        private val start=android.os.SystemClock.elapsedRealtime();private var count=0L
+        fun pace(bytes:Int,stopped:()->Boolean){
+            if(capKiB<=0)return
+            count+=bytes
+            while(!stopped()){
+                val remaining=(count.toDouble()*1000/(capKiB*1024)).toLong()-(android.os.SystemClock.elapsedRealtime()-start)
+                if(remaining<=0)return
+                Thread.sleep(minOf(remaining,100L))
+            }
+        }
+    }
 
     // Follow ordinary HTTP redirects, obtaining cookies for each destination
     // from this profile only. Never forward the original Cookie header blindly.
@@ -86,20 +128,22 @@ object Downloads {
         error("Too many download redirects")
     }
 
-    fun startUrl(activity:MainActivity,profile:Long,privateMode:Boolean,url:String,agent:String?,disposition:String?,mime:String?,cookies:(String)->String?,finished:()->Unit){
+    fun startUrl(activity:MainActivity,profile:Long,privateMode:Boolean,url:String,agent:String?,disposition:String?,mime:String?,cookies:(String)->String?,suggestedName:String?=null,totalHint:Long=0,finished:()->Unit){
         var partial:File?=null;var registered:Long?=null
         try{
-            val address=URL(url);require(address.protocol in listOf("http","https")&&address.userInfo==null&&address.host.isNotBlank()){ "Enter a public HTTP(S) file URL" }
+            require(validLink(url)){"Enter a valid HTTP(S) file URL"}
+            val opts=options(profile);val connections=if(privateMode||opts.limitKiB>0)1 else opts.connections
             val epoch=privateEpoch.get()
             val folder=(if(privateMode)File(privateRoot(activity),epoch.toString()) else File(activity.filesDir,"downloads/profile-$profile")).apply{mkdirs()}
             val file=File.createTempFile("download-", ".part", folder);partial=file
-            var name=fileName(url,disposition,mime)
+            var name=suggestedName?.let{safeName(it)}?:fileName(url,disposition,mime)
+            var finalUrl="";var type=mime.orEmpty();var serverName=""
             var target=File(folder,"${file.nameWithoutExtension}-$name")
-            val id=if(privateMode)privateId.getAndDecrement() else (NativeCore.call("download_add","profile" to profile,"name" to name,"path" to target.absolutePath,"total" to 0L) as Number).toLong()
+            val id=if(privateMode)privateId.getAndDecrement() else (NativeCore.call("download_add","profile" to profile,"name" to name,"path" to target.absolutePath,"total" to totalHint.coerceAtLeast(0),"source" to url,"mime" to type,"connections" to connections,"limit_kib" to opts.limitKiB) as Number).toLong()
             val flag=AtomicInteger(0);jobs[id]=flag;registered=id
-            var expected=0L
+            var expected=totalHint.coerceAtLeast(0)
             fun update(state:String,received:Long){
-                if(privateMode){synchronized(privateRecords){if(epoch!=privateEpoch.get())return;privateRecords[id]=JSONObject().put("id",id).put("name",name).put("path",target.absolutePath).put("status",state).put("received",received).put("total",expected)}}
+                if(privateMode){synchronized(privateRecords){if(epoch!=privateEpoch.get())return;privateRecords[id]=JSONObject().put("id",id).put("name",name).put("path",target.absolutePath).put("status",state).put("received",received).put("total",expected).put("source",url).put("final_url",finalUrl).put("mime",type).put("server",serverName).put("connections",connections).put("limit_kib",opts.limitKiB)}}
                 else NativeCore.call("download_update","profile" to profile,"id" to id,"status" to state,"received" to received,"total" to expected)
             }
             update("Queued",0)
@@ -111,7 +155,9 @@ object Downloads {
                     running.add(id);update("In progress",0)
                     val opened=openDownload(url,agent,cookies){flag.get()!=0}
                     val c=opened.connection;connection=c
-                    name=fileName(c.url.toString(),c.getHeaderField("Content-Disposition")?:disposition,c.contentType?:mime)
+                    name=suggestedName?.let{safeName(it)}?:fileName(c.url.toString(),c.getHeaderField("Content-Disposition")?:disposition,c.contentType?:mime)
+                    finalUrl=c.url.toString();type=c.contentType?:type;serverName=c.getHeaderField("Server").orEmpty().take(300)
+                    if(!privateMode)NativeCore.call("download_details_set","profile" to profile,"id" to id,"final_url" to finalUrl,"mime" to type,"server" to serverName)
                     target=File(folder,"${file.nameWithoutExtension}-$name")
                     expected=c.getHeaderField("Content-Length")?.toLongOrNull()?.coerceAtLeast(0)?:0L
                     if(!privateMode)NativeCore.call("download_metadata","profile" to profile,"id" to id,"name" to name,"path" to target.absolutePath)
@@ -122,10 +168,10 @@ object Downloads {
                     }
                     update("In progress",0)
                     var accelerated=false
-                    if(canResume&&RangeTransfer.eligible(expected)&&flag.get()==0){
+                    if(canResume&&connections>1&&RangeTransfer.eligible(expected)&&flag.get()==0){
                         try{
                             file.outputStream().use{output->
-                                RangeTransfer.download(c.url,validator!!,expected,0,output,{flag.get()!=0}){position->received=position;update("In progress",received)}
+                                RangeTransfer.download(c.url,validator!!,expected,0,output,connections,{flag.get()!=0}){position->received=position;update("In progress",received)}
                             }
                             accelerated=received==expected||flag.get()!=0
                         }catch(e:Exception){
@@ -135,10 +181,10 @@ object Downloads {
                         }
                     }
                     if(!accelerated&&flag.get()==0)c.inputStream.use{input->file.outputStream().use{output->
-                        val buffer=ByteArray(64*1024);var last=0L;var lastAt=android.os.SystemClock.elapsedRealtime()
+                        val buffer=ByteArray(bufferSize(opts.limitKiB));var last=0L;var lastAt=android.os.SystemClock.elapsedRealtime();val gate=RateGate(opts.limitKiB)
                         while(flag.get()==0){
                             val n=input.read(buffer);if(n<0)break
-                            output.write(buffer,0,n);received+=n
+                            output.write(buffer,0,n);received+=n;gate.pace(n){flag.get()!=0}
                             val now=android.os.SystemClock.elapsedRealtime()
                             if(received-last>=1024*1024||now-lastAt>=750){update("In progress",received);last=received;lastAt=now}
                         }
@@ -150,6 +196,7 @@ object Downloads {
                     }else{
                         check(file.renameTo(target)){"Cannot finalize downloaded file"}
                         if(!privateMode)clearResume(profile,id)
+                        if(expected==0L)expected=received
                         update("Completed",received)
                     }
                 }catch(e:Exception){
@@ -171,8 +218,9 @@ object Downloads {
         require(partial.path.startsWith(root.path+File.separator)&&target.path.startsWith(root.path+File.separator)&&partial.isFile)
         val total=info.getLong("total");val offset=partial.length();require(offset in 0..total)
         val etag=info.getString("etag");val url=URL(info.getString("url"));require(url.protocol=="https"&&url.userInfo==null)
+        val opts=options(profile);val connections=if(opts.limitKiB>0)1 else opts.connections
         val flag=AtomicInteger(0);if(jobs.putIfAbsent(id,flag)!=null)return
-        try{NativeCore.call("download_update","profile" to profile,"id" to id,"status" to "Queued","received" to offset,"total" to total)}catch(e:Exception){jobs.remove(id);throw e}
+        try{NativeCore.call("download_limits_set","profile" to profile,"id" to id,"connections" to connections,"limit_kib" to opts.limitKiB);NativeCore.call("download_update","profile" to profile,"id" to id,"status" to "Queued","received" to offset,"total" to total)}catch(e:Exception){jobs.remove(id);throw e}
         service(activity)
         worker.execute{
             var received=offset;var connection:HttpURLConnection?=null
@@ -180,7 +228,14 @@ object Downloads {
             try{
                 if(flag.get()!=0){if(flag.get()==2){partial.delete();clearResume(profile,id);update("Cancelled")}else update("Paused");return@execute}
                 running.add(id);update("In progress")
-                if(offset<total){
+                var parallel=false
+                if(offset<total&&connections>1&&RangeTransfer.eligible(total-offset)&&flag.get()==0){
+                    try{
+                        FileOutputStream(partial,true).use{output->RangeTransfer.download(url,etag,total,offset,output,connections,{flag.get()!=0}){position->received=position;update("In progress")}}
+                        parallel=received==total||flag.get()!=0
+                    }catch(e:Exception){if(received>offset)throw e}
+                }
+                if(!parallel&&offset<total&&flag.get()==0){
                     val c=(url.openConnection() as HttpURLConnection).apply{
                         instanceFollowRedirects=false;connectTimeout=15000;readTimeout=15000
                         setRequestProperty("Range","bytes=$offset-");setRequestProperty("If-Range",etag);setRequestProperty("Accept-Encoding","identity")
@@ -189,8 +244,8 @@ object Downloads {
                         c.getHeaderField("Content-Range")=="bytes $offset-${total-1}/$total"&&
                         (c.getHeaderField("Content-Encoding")==null||c.getHeaderField("Content-Encoding").equals("identity",true))){"Server cannot safely resume; restart from website"}
                     c.inputStream.use{input->FileOutputStream(partial,true).use{output->
-                        val buffer=ByteArray(64*1024);var last=received;var lastAt=android.os.SystemClock.elapsedRealtime()
-                        while(flag.get()==0&&received<total){val n=input.read(buffer,0,minOf(buffer.size.toLong(),total-received).toInt());if(n<0)break;output.write(buffer,0,n);received+=n;val now=android.os.SystemClock.elapsedRealtime();if(received-last>=1024*1024||now-lastAt>=750){update("In progress");last=received;lastAt=now}}
+                        val buffer=ByteArray(bufferSize(opts.limitKiB));var last=received;var lastAt=android.os.SystemClock.elapsedRealtime();val gate=RateGate(opts.limitKiB)
+                        while(flag.get()==0&&received<total){val n=input.read(buffer,0,minOf(buffer.size.toLong(),total-received).toInt());if(n<0)break;output.write(buffer,0,n);received+=n;gate.pace(n){flag.get()!=0};val now=android.os.SystemClock.elapsedRealtime();if(received-last>=1024*1024||now-lastAt>=750){update("In progress");last=received;lastAt=now}}
                     }}
                 }
                 if(flag.get()==2){partial.delete();clearResume(profile,id);update("Cancelled")}

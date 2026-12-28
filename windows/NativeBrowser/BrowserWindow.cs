@@ -256,6 +256,28 @@ internal sealed class BrowserWindow : Window
         var searchGlyph=IconButton("search","Choose search engine",()=>EditSettings("search"));addressRow.Children.Add(searchGlyph);
         address.BorderThickness=new Thickness(0);address.Background=palette.Container;address.Padding=new Thickness(6,8,8,8);Grid.SetColumn(address,1);addressRow.Children.Add(address);var refresh=IconButton("reload","Refresh page",()=>{if(active?.Url=="about:blank")RenderStartPage();else active?.View?.Reload();return Task.CompletedTask;});Grid.SetColumn(refresh,2);addressRow.Children.Add(refresh);addressTray.Child=addressRow;
         Grid.SetColumn(addressTray,1);toolbar.Children.Add(addressTray);
+        // Select the current URL once on entry, not on every click or edit.
+        // The first pointer release may move the caret after GotFocus, so run
+        // the final selection after that release has passed through TextBox.
+        bool selectOnFirstRelease=false;
+        string? focusText=null;
+        void SelectFocusedAddress(string expected){
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>{
+                if(!closed&&address.FocusState!=FocusState.Unfocused&&address.Text==expected)address.SelectAll();
+            });
+        }
+        address.GotFocus+=(_,_)=>{
+            focusText=address.Text;
+            selectOnFirstRelease=address.FocusState==FocusState.Pointer;
+            SelectFocusedAddress(focusText);
+        };
+        address.LostFocus+=(_,_)=>{selectOnFirstRelease=false;focusText=null;};
+        address.AddHandler(UIElement.PointerReleasedEvent,new PointerEventHandler((_,_)=>{
+            if(!selectOnFirstRelease)return;
+            selectOnFirstRelease=false;
+            if(focusText is string expected)SelectFocusedAddress(expected);
+        }),true);
+        address.AddHandler(UIElement.PointerCanceledEvent,new PointerEventHandler((_,_)=>{selectOnFirstRelease=false;}),true);
         address.KeyDown+=async(_,e)=>{if(e.Key==VirtualKey.Enter){e.Handled=true;await Run(()=>Navigate(address.Text));}};
         var go=IconButton("forward","Go",()=>Navigate(address.Text));goButton=go;Grid.SetColumn(go,2);toolbar.Children.Add(go);
         Grid.SetRow(toolbar,1);root.Children.Add(toolbar);
@@ -1224,7 +1246,7 @@ internal sealed class BrowserWindow : Window
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.19","Mooncell",()=>{},false));
+                DialogRow("info","Version 0.8.21","Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
             if(selected=="profiles"){await Profiles();return;}
@@ -1508,19 +1530,91 @@ internal sealed class BrowserWindow : Window
         }catch(Exception ex){status.Text=ex.Message;}
         finally{prompting=false;deferral.Complete();}
     }
+    private static void CopyDownloadLink(string link){
+        if(string.IsNullOrWhiteSpace(link))return;
+        var data=new Windows.ApplicationModel.DataTransfer.DataPackage();
+        data.SetText(link);Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data);
+    }
+    private static async Task<string> PasteDownloadLink(){
+        var view=Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+        return view.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text)?await view.GetTextAsync():"";
+    }
+    private StackPanel DownloadControls(long owner){
+        var box=Panel();var current=Core.Call("settings",("profile",owner));
+        var connections=new ComboBox{Header="Maximum connections per managed download",HorizontalAlignment=HorizontalAlignment.Stretch};
+        for(int i=1;i<=4;i++)connections.Items.Add(i.ToString());
+        connections.SelectedIndex=Math.Clamp(int.Parse(current.GetProperty("download_connections").GetString()!),1,4)-1;
+        var cap=new TextBox{Header="Speed limit (KiB/s; 0 = unlimited)",Text=current.GetProperty("download_limit_kib").GetString()??"0"};
+        var apply=new Button{Content="Apply to future transfers"};var note=ExtensionText("Capped public transfers use one connection. Original WebView2 website downloads use the engine's own settings.");
+        apply.Click+=(_,_)=>{
+            try{
+                if(!long.TryParse(cap.Text,out var value)||value<0||value>102400)throw new InvalidOperationException("Enter a speed between 0 and 102400 KiB/s.");
+                Core.Call("set_setting",("profile",owner),("key","download_connections"),("value",(connections.SelectedIndex+1).ToString()));
+                Core.Call("set_setting",("profile",owner),("key","download_limit_kib"),("value",value.ToString()));
+                if(owner==profile)settings=Core.Call("settings",("profile",owner));
+                note.Text="Saved. Applies to new/resumed managed downloads.";
+            }catch(Exception error){note.Text=error.Message;}
+        };
+        box.Children.Add(connections);box.Children.Add(cap);box.Children.Add(apply);box.Children.Add(note);return box;
+    }
+    private sealed record DownloadChoice(string Url,string Name,long Size);
+    private async Task<DownloadChoice?> DownloadPrompt(long owner,string original,string originalName,long size,string mime,bool browser,bool privateMode){
+        var panel=Panel();var dialog=Dialog("Download file",Scroll(panel));
+        var link=new TextBox{Header="Direct download link",Text=original,TextWrapping=TextWrapping.Wrap,AcceptsReturn=false,IsReadOnly=privateMode&&browser};
+        var name=new TextBox{Header="File name",Text=originalName};var info=ExtensionText("");var note=ExtensionText("");
+        var copy=new Button{Content="Copy link"};var paste=new Button{Content="Paste",IsEnabled=!link.IsReadOnly};var check=new Button{Content="Check size"};
+        var actions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};actions.Children.Add(copy);actions.Children.Add(paste);actions.Children.Add(check);
+        panel.Children.Add(link);panel.Children.Add(actions);panel.Children.Add(name);panel.Children.Add(new Border{Background=palette.Container,CornerRadius=new CornerRadius(20),Padding=new Thickness(12),Child=info});panel.Children.Add(note);
+        if(!privateMode)panel.Children.Add(new Expander{Header="Transfer settings",Content=DownloadControls(owner),HorizontalAlignment=HorizontalAlignment.Stretch});
+        bool checking=false,changedName=false,updatingName=false,dismissed=false;long hint=size;string checkedUrl="";DirectDownloads.ProbeResult? result=null;
+        void Render(){
+            bool same=link.Text==original||link.Text.Trim()==original;var p=checkedUrl==link.Text.Trim()?result:null;hint=p?.Size??(same?size:0);
+            info.Text="Size: "+(hint>0?DownloadSize(hint):"Unknown until server responds")+"\nServer: "+DirectDownloads.Host(p?.Url??link.Text)+"\nType: "+(p?.Mime??(same?mime:"Unknown"))+(string.IsNullOrEmpty(p?.Server)?"":"\nServer software: "+p.Server);
+            dialog.IsPrimaryButtonEnabled=(browser&&same||DirectDownloads.ValidLink(link.Text))&&!string.IsNullOrWhiteSpace(name.Text);
+            copy.IsEnabled=!string.IsNullOrWhiteSpace(link.Text);check.IsEnabled=DirectDownloads.ValidLink(link.Text)&&!checking;
+            if(!checking)note.Text=privateMode&&browser?"Private website downloads preserve the original engine request.":browser&&!same?"Edited links start a new public transfer without browser cookies, saved in Mooncell's managed download folder.":"";
+        }
+        name.TextChanged+=(_,_)=>{if(!updatingName)changedName=true;Render();};
+        link.TextChanged+=(_,_)=>{result=null;if(!changedName){updatingName=true;name.Text=link.Text.Trim()==original?originalName:DirectDownloads.SuggestedName(link.Text);updatingName=false;}Render();};
+        copy.Click+=(_,_)=>{try{CopyDownloadLink(link.Text);note.Text="Copied.";}catch(Exception error){note.Text=error.Message;}};
+        paste.Click+=async(_,_)=>{try{var value=await PasteDownloadLink();if(!dismissed)link.Text=value.Trim();}catch(Exception error){if(!dismissed)note.Text=error.Message;}};
+        using var cancel=new CancellationTokenSource();
+        check.Click+=async(_,_)=>{
+            string input=link.Text.Trim();checking=true;Render();note.Text="Checking size without website cookies…";
+            try{
+                if(Setting("https_only")=="true"&&!input.StartsWith("https://",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("HTTPS-only navigation is enabled.");
+                var p=await DirectDownloads.Probe(input,cancel.Token);
+                if(!dismissed&&input==link.Text.Trim()){result=p;checkedUrl=input;if(!changedName&&input!=original){updatingName=true;name.Text=p.Name;updatingName=false;}}
+            }catch(Exception error){if(!dismissed&&input==link.Text.Trim()){checking=false;Render();note.Text=error.Message;return;}}
+            if(!dismissed){checking=false;Render();}
+        };
+        dialog.PrimaryButtonText="Download";Render();
+        try{return await dialog.ShowAsync()==ContentDialogResult.Primary?new DownloadChoice(link.Text.Trim(),DirectDownloads.SafeName(name.Text),hint):null;}
+        finally{dismissed=true;cancel.Cancel();}
+    }
     private async Task Download(Tab t,long owner,CoreWebView2DownloadStartingEventArgs e){
         e.Handled=true;
         if(active!=t||prompting||closed||appLocked){e.Cancel=true;return;}
         var deferral=e.GetDeferral();prompting=true;
         try{
-            var op=e.DownloadOperation;var name=Path.GetFileName(e.ResultFilePath);
+            var op=e.DownloadOperation;var original=op.Uri;var originalName=Path.GetFileName(e.ResultFilePath);
+            long Total()=>Math.Max(op.State==CoreWebView2DownloadState.Completed?op.BytesReceived:0,Convert.ToInt64(op.TotalBytesToReceive));
+            var choice=await DownloadPrompt(owner,original,string.IsNullOrWhiteSpace(originalName)?"download.bin":originalName,Total(),op.MimeType,true,t.Private);
+            if(choice==null||closed||appLocked){e.Cancel=true;return;}
+            if(choice.Url!=original){
+                e.Cancel=true;
+                if(t.Private)throw new InvalidOperationException("Private website downloads keep their original request.");
+                if(Setting("https_only")=="true"&&!choice.Url.StartsWith("https://",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("HTTPS-only navigation is enabled.");
+                DirectDownloads.Start(owner,choice.Url,choice.Name,choice.Size);status.Text="Added edited link to queue";return;
+            }
+            var name=choice.Name;
             var picker=new FileSavePicker{SuggestedFileName=Path.GetFileNameWithoutExtension(name)};
             var ext=Path.GetExtension(name);if(string.IsNullOrWhiteSpace(ext))ext=".bin";
             picker.FileTypeChoices.Add("Download",new List<string>{ext});WinRT.Interop.InitializeWithWindow.Initialize(picker,WinRT.Interop.WindowNative.GetWindowHandle(this));
             var file=await picker.PickSaveFileAsync();if(file==null){e.Cancel=true;return;}
             e.ResultFilePath=file.Path;
-            long Total()=>Math.Max(0,Convert.ToInt64(op.TotalBytesToReceive));
-            long id=t.Private?nextPrivate--:Core.Call("download_add",("profile",owner),("name",name),("path",file.Path),("total",Total())).GetInt64();
+            name=Path.GetFileName(file.Path);
+            long id=t.Private?nextPrivate--:Core.Call("download_add",("profile",owner),("name",name),("path",file.Path),("total",Total()),("source",original),("mime",op.MimeType)).GetInt64();
             liveDownloads[id]=op;
             if(t.Private)privateDownloads[id]=(name,file.Path,op);
             long last=0;var lastUpdate=System.Diagnostics.Stopwatch.StartNew();
@@ -1535,7 +1629,7 @@ internal sealed class BrowserWindow : Window
         }catch(Exception ex){e.Cancel=true;status.Text=ex.Message;}
         finally{prompting=false;deferral.Complete();}
     }
-    private sealed record DownloadRow(long Id,string Name,string Path,string State,long Got,long Total,bool Resume);
+    private sealed record DownloadRow(long Id,string Name,string Path,string State,long Got,long Total,bool Resume,string Source,string FinalUrl,string Mime,string Server,int Connections,long LimitKiB);
     private static string DownloadSize(long bytes){
         double size=Math.Max(0,bytes);string[] units=["B","KB","MB","GB","TB"];int unit=0;
         while(size>=1024&&unit<units.Length-1){size/=1024;unit++;}
@@ -1549,11 +1643,15 @@ internal sealed class BrowserWindow : Window
         var counts=new TextBlock{Opacity=.8};var feedback=new TextBlock{TextWrapping=TextWrapping.Wrap,Opacity=.8};
         var summary=new StackPanel{Spacing=6};summary.Children.Add(headline);summary.Children.Add(counts);
         panel.Children.Add(new Border{Background=palette.Container,CornerRadius=new CornerRadius(24),Padding=new Thickness(14),Child=summary});
-        var link=new TextBox{PlaceholderText="Public HTTP(S) file URL",Visibility=privateMode?Visibility.Collapsed:Visibility.Visible};
-        var add=new Button{Content="Add to queue",Visibility=privateMode?Visibility.Collapsed:Visibility.Visible};
+        var link=new TextBox{Header="Direct file link"};
+        var filename=new TextBox{Header="File name (optional)"};
+        var add=new Button{Content="Add to queue"};var paste=new Button{Content="Paste"};var copy=new Button{Content="Copy"};var check=new Button{Content="Check size"};
+        var linkInfo=ExtensionText("");Expander? taskEditor=null;long hint=0;bool managerClosed=false;using var previewCancellation=new CancellationTokenSource();
         if(!privateMode){
-            panel.Children.Add(link);panel.Children.Add(add);
-            panel.Children.Add(new TextBlock{Text="Public links use up to four validated range connections. Website downloads keep their own WebView2 authentication.",TextWrapping=TextWrapping.Wrap,Opacity=.75});
+            var newTask=new StackPanel{Spacing=6};newTask.Children.Add(link);newTask.Children.Add(filename);
+            var linkButtons=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};linkButtons.Children.Add(copy);linkButtons.Children.Add(paste);linkButtons.Children.Add(check);newTask.Children.Add(linkButtons);
+            newTask.Children.Add(linkInfo);newTask.Children.Add(add);taskEditor=new Expander{Header="Add / edit direct download",Content=newTask,HorizontalAlignment=HorizontalAlignment.Stretch};panel.Children.Add(taskEditor);
+            panel.Children.Add(new Expander{Header="Transfer settings",Content=DownloadControls(owner),HorizontalAlignment=HorizontalAlignment.Stretch});
         }
         var toolbar=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8};
         var pauseAll=new Button{Content="Pause resumable"};var resumeAll=new Button{Content="Resume all"};
@@ -1561,6 +1659,7 @@ internal sealed class BrowserWindow : Window
         var search=new TextBox{PlaceholderText="Find downloads"};panel.Children.Add(search);
         var filters=new ComboBox{HorizontalAlignment=HorizontalAlignment.Stretch};
         foreach(var f in new[]{"All","Active","Paused","Completed","Failed"})filters.Items.Add(f);filters.SelectedIndex=0;panel.Children.Add(filters);
+        var sort=new ComboBox{Header="Sort by",HorizontalAlignment=HorizontalAlignment.Stretch};foreach(var value in new[]{"Newest","Name","Size","Status"})sort.Items.Add(value);sort.SelectedIndex=0;panel.Children.Add(sort);
         panel.Children.Add(feedback);var list=new StackPanel{Spacing=8};panel.Children.Add(list);
         var previous=new Dictionary<long,long>();var tracked=new Dictionary<long,(TextBlock Detail,ProgressBar Bar)>();
         var timestamp=System.Diagnostics.Stopwatch.StartNew();var signature="";
@@ -1573,12 +1672,12 @@ internal sealed class BrowserWindow : Window
         void Cancel(DownloadRow r){if(liveDownloads.TryGetValue(r.Id,out var native))native.Cancel();else DirectDownloads.Stop(r.Id,true);}
         void Safe(Action action){try{action();feedback.Text="";}catch(Exception error){feedback.Text=error.Message;}}
         List<DownloadRow> Read(){
-            if(privateMode)return privateDownloads.Select(kv=>new DownloadRow(kv.Key,kv.Value.Name,kv.Value.Path,kv.Value.Operation.State==CoreWebView2DownloadState.InProgress?"In progress":kv.Value.Operation.State.ToString(),kv.Value.Operation.BytesReceived,Math.Max(0,Convert.ToInt64(kv.Value.Operation.TotalBytesToReceive)),kv.Value.Operation.CanResume)).ToList();
+            if(privateMode)return privateDownloads.Select(kv=>new DownloadRow(kv.Key,kv.Value.Name,kv.Value.Path,kv.Value.Operation.State==CoreWebView2DownloadState.InProgress?"In progress":kv.Value.Operation.State.ToString(),kv.Value.Operation.BytesReceived,Math.Max(kv.Value.Operation.State==CoreWebView2DownloadState.Completed?kv.Value.Operation.BytesReceived:0,Convert.ToInt64(kv.Value.Operation.TotalBytesToReceive)),kv.Value.Operation.CanResume,kv.Value.Operation.Uri,"",kv.Value.Operation.MimeType,"",0,0)).ToList();
             return Core.Call("downloads",("profile",owner)).EnumerateArray().Select(r=>{
                 long id=r.GetProperty("id").GetInt64();string state=r.GetProperty("status").GetString()!;
                 long got=r.GetProperty("received").GetInt64(),total=r.GetProperty("total").GetInt64();bool resumable=r.GetProperty("can_resume").GetBoolean();
-                if(liveDownloads.TryGetValue(id,out var op)){state=op.State==CoreWebView2DownloadState.InProgress?"In progress":op.State.ToString();got=op.BytesReceived;total=Math.Max(0,Convert.ToInt64(op.TotalBytesToReceive));resumable=op.CanResume;}
-                return new DownloadRow(id,r.GetProperty("name").GetString()!,r.GetProperty("path").GetString()!,state,got,total,resumable);
+                if(liveDownloads.TryGetValue(id,out var op)){state=op.State==CoreWebView2DownloadState.InProgress?"In progress":op.State.ToString();got=op.BytesReceived;total=Math.Max(op.State==CoreWebView2DownloadState.Completed?op.BytesReceived:0,Convert.ToInt64(op.TotalBytesToReceive));resumable=op.CanResume;}
+                return new DownloadRow(id,r.GetProperty("name").GetString()!,r.GetProperty("path").GetString()!,state,got,total,resumable,r.GetProperty("source").GetString()??"",r.GetProperty("final_url").GetString()??"",r.GetProperty("mime").GetString()??"",r.GetProperty("server").GetString()??"",r.GetProperty("connections").GetInt32(),r.GetProperty("limit_kib").GetInt64());
             }).ToList();
         }
         void Refresh(){
@@ -1590,10 +1689,11 @@ internal sealed class BrowserWindow : Window
             headline.Text=DownloadSize(aggregate)+"/s";counts.Text=$"{rows.Count(r=>r.State=="In progress")} active · {rows.Count(r=>r.State=="Queued")} queued · {rows.Count(r=>r.State=="Completed")} completed";
             pauseAll.IsEnabled=rows.Any(Pausable);resumeAll.IsEnabled=rows.Any(Resumable);
             string category=filters.SelectedItem?.ToString()??"All";
-            var shown=rows.Where(r=>r.Name.Contains(search.Text,StringComparison.OrdinalIgnoreCase)&&(category switch{
+            var shown=rows.Where(r=>(r.Name.Contains(search.Text,StringComparison.OrdinalIgnoreCase)||r.Source.Contains(search.Text,StringComparison.OrdinalIgnoreCase)||r.FinalUrl.Contains(search.Text,StringComparison.OrdinalIgnoreCase))&&(category switch{
                 "Active"=>ActiveRow(r),"Paused"=>r.State is "Paused" or "Interrupted","Completed"=>r.State.StartsWith("Completed",StringComparison.Ordinal),
                 "Failed"=>r.State is "Failed" or "Cancelled",_=>true})).ToList();
-            var next=string.Join("|",shown.Select(r=>$"{r.Id}:{r.State}:{r.Name}:{r.Path}:{r.Resume}:{Pausable(r)}:{Resumable(r)}"));
+            shown=sort.SelectedIndex switch{1=>shown.OrderBy(r=>r.Name,StringComparer.OrdinalIgnoreCase).ToList(),2=>shown.OrderByDescending(r=>r.Total).ToList(),3=>shown.OrderBy(r=>r.State).ToList(),_=>shown.OrderByDescending(r=>privateMode?-r.Id:r.Id).ToList()};
+            var next=string.Join("|",shown.Select(r=>$"{r.Id}:{r.State}:{r.Name}:{r.Path}:{r.Resume}:{r.Source}:{r.FinalUrl}:{r.Total}:{r.Mime}:{r.Server}:{r.Connections}:{r.LimitKiB}:{Pausable(r)}:{Resumable(r)}"));
             if(next!=signature||list.Children.Count==0){
                 signature=next;list.Children.Clear();tracked.Clear();
                 if(shown.Count==0)list.Children.Add(new TextBlock{Text="No matching downloads"});
@@ -1614,7 +1714,24 @@ internal sealed class BrowserWindow : Window
                         ButtonFor("Folder",()=>{var start=new System.Diagnostics.ProcessStartInfo("explorer.exe"){UseShellExecute=false};start.ArgumentList.Add("/select,"+r.Path);System.Diagnostics.Process.Start(start);});
                     }
                     if(!privateMode&&!ActiveRow(r))ButtonFor("Remove record",()=>{if(DirectDownloads.Contains(r.Id))return;liveDownloads.Remove(r.Id);DirectDownloads.Remove(owner,r.Id);});
-                    content.Children.Add(buttons);list.Children.Add(new Border{Background=palette.Container,CornerRadius=new CornerRadius(20),Padding=new Thickness(12),Child=content});
+                    content.Children.Add(buttons);
+                    var details=new StackPanel{Spacing=5};var host=DirectDownloads.Host(string.IsNullOrEmpty(r.FinalUrl)?r.Source:r.FinalUrl);
+                    details.Children.Add(ExtensionText("Server: "+host+"\nSize: "+(r.Total>0?DownloadSize(r.Total):"Unknown")+"\nType: "+(string.IsNullOrWhiteSpace(r.Mime)?"Unknown":r.Mime)));
+                    if(!string.IsNullOrWhiteSpace(r.Server))details.Children.Add(ExtensionText("Server software: "+r.Server));
+                    if(!string.IsNullOrWhiteSpace(r.Source)){
+                        details.Children.Add(new TextBox{Header="Direct link",Text=r.Source,IsReadOnly=true,TextWrapping=TextWrapping.Wrap});
+                        var copySource=new Button{Content="Copy link"};copySource.Click+=(_,_)=>Safe(()=>CopyDownloadLink(r.Source));details.Children.Add(copySource);
+                    }else details.Children.Add(ExtensionText("Link not recorded for this older download."));
+                    if(!string.IsNullOrWhiteSpace(r.FinalUrl)&&r.FinalUrl!=r.Source){
+                        details.Children.Add(new TextBox{Header="Final redirected link",Text=r.FinalUrl,IsReadOnly=true,TextWrapping=TextWrapping.Wrap});
+                        var copyFinal=new Button{Content="Copy final link"};copyFinal.Click+=(_,_)=>Safe(()=>CopyDownloadLink(r.FinalUrl));details.Children.Add(copyFinal);
+                    }
+                    if(r.Connections>0)details.Children.Add(ExtensionText("Connection limit: "+r.Connections+" · Speed limit: "+(r.LimitKiB==0?"Unlimited":r.LimitKiB+" KiB/s")));
+                    if(!privateMode){
+                        var edit=new Button{Content="Edit / retry as new download"};edit.Click+=(_,_)=>{if(taskEditor!=null)taskEditor.IsExpanded=true;link.Text=r.Source;filename.Text=r.Name;hint=r.Total;link.Focus(FocusState.Programmatic);linkInfo.Text="Edit the link above, then Add to queue. The original record and any partial data are kept.";};details.Children.Add(edit);
+                    }
+                    content.Children.Add(new Expander{Header="Details · "+host,Content=details,HorizontalAlignment=HorizontalAlignment.Stretch});
+                    list.Children.Add(new Border{Background=palette.Container,CornerRadius=new CornerRadius(20),Padding=new Thickness(12),Child=content});
                 }
             }
             foreach(var r in shown){
@@ -1626,12 +1743,23 @@ internal sealed class BrowserWindow : Window
                 controls.Bar.IsIndeterminate=r.Total<=0&&r.State=="In progress";controls.Bar.Value=progress;
             }
         }
-        add.Click+=(_,_)=>{Safe(()=>{if(Setting("https_only")=="true"&&!link.Text.Trim().StartsWith("https://",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("HTTPS-only navigation is enabled.");DirectDownloads.Start(owner,link.Text);link.Text="";});Safe(Refresh);};
+        link.TextChanged+=(_,_)=>{hint=0;linkInfo.Text="Server: "+DirectDownloads.Host(link.Text)+" · Size unknown";};
+        copy.Click+=(_,_)=>Safe(()=>CopyDownloadLink(link.Text));
+        paste.Click+=async(_,_)=>{try{var value=await PasteDownloadLink();if(!managerClosed)link.Text=value.Trim();}catch(Exception error){if(!managerClosed)feedback.Text=error.Message;}};
+        check.Click+=async(_,_)=>{
+            string source=link.Text.Trim();check.IsEnabled=false;linkInfo.Text="Checking size without cookies…";
+            try{
+                if(Setting("https_only")=="true"&&!source.StartsWith("https://",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("HTTPS-only navigation is enabled.");
+                var response=await DirectDownloads.Probe(source,previewCancellation.Token);if(!managerClosed&&link.Text.Trim()==source){hint=response.Size;linkInfo.Text="Server: "+DirectDownloads.Host(response.Url)+" · Size: "+(hint>0?DownloadSize(hint):"Unknown")+" · "+response.Mime;if(string.IsNullOrWhiteSpace(filename.Text))filename.Text=response.Name;}
+            }catch(Exception error){if(!managerClosed&&link.Text.Trim()==source)linkInfo.Text=error.Message;}
+            finally{if(!managerClosed)check.IsEnabled=true;}
+        };
+        add.Click+=(_,_)=>{Safe(()=>{if(Setting("https_only")=="true"&&!link.Text.Trim().StartsWith("https://",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("HTTPS-only navigation is enabled.");DirectDownloads.Start(owner,link.Text,filename.Text,hint);link.Text="";filename.Text="";linkInfo.Text="Added to queue.";});Safe(Refresh);};
         pauseAll.Click+=(_,_)=>{Safe(()=>{foreach(var r in rows.Where(Pausable))Pause(r);});Safe(Refresh);};
         resumeAll.Click+=(_,_)=>{Safe(()=>{foreach(var r in rows.Where(Resumable))Resume(r);});Safe(Refresh);};
-        search.TextChanged+=(_,_)=>Safe(Refresh);filters.SelectionChanged+=(_,_)=>Safe(Refresh);
+        search.TextChanged+=(_,_)=>Safe(Refresh);filters.SelectionChanged+=(_,_)=>Safe(Refresh);sort.SelectionChanged+=(_,_)=>Safe(Refresh);
         var timer=new Microsoft.UI.Xaml.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(900)};
         timer.Tick+=(_,_)=>Safe(Refresh);
-        Safe(Refresh);timer.Start();try{await dialog.ShowAsync();}finally{timer.Stop();}
+        Safe(Refresh);timer.Start();try{await dialog.ShowAsync();}finally{managerClosed=true;previewCancellation.Cancel();timer.Stop();}
     }
 }

@@ -40,13 +40,19 @@ def main():
         migration = re.search(r'db.execute_batch\("(BEGIN IMMEDIATE; DROP TABLE IF EXISTS sync_pending;[^"]+)"\)',source).group(1)
         db.executescript(migration)
         assert db.execute("PRAGMA user_version").fetchone()==(1,)
-        # Match the Rust v2 completion marker after the idempotent migration.
+        # Match the Rust v3 completion marker after the idempotent migration.
         version = int(re.search(r'db.pragma_update\(None,"user_version",(\d+)\)\?;',source).group(1))
         db.execute(f"PRAGMA user_version={version}")
-        assert db.execute("PRAGMA user_version").fetchone()==(2,)
+        assert db.execute("PRAGMA user_version").fetchone()==(3,)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('sync_state','sync_pending')").fetchall()
         assert db.execute("SELECT url FROM tabs WHERE id=?",(t,)).fetchone()==("https://example.org/",)
         assert db.execute("SELECT name FROM profiles WHERE id=2").fetchone()==("Work",)
+        profile_query = re.search(r'db.prepare\("(SELECT p.id,p.name FROM profiles[^"]+)"\)', source).group(1)
+        profile_insert = re.search(r'tx.prepare\("(INSERT INTO profile_order[^"]+)"\)', source).group(1)
+        with db:
+            db.execute(profile_insert,(2,0))
+            db.execute(profile_insert,(1,1))
+        assert [r[0] for r in db.execute(profile_query)] == [2,1]
         # Actual Rust shortcut SQL: scoped additions, rename-by-URL, and scoped deletes.
         upsert=re.search(r'tx.execute\("(INSERT INTO shortcuts[^"]+)"',source).group(1)
         remove=re.search(r'db.execute\("(DELETE FROM shortcuts[^"]+)"',source).group(1)
@@ -74,6 +80,7 @@ def main():
             db.execute("DELETE FROM profiles WHERE id=2")
         assert len(db.execute(global_query).fetchall())==1
         assert db.execute("SELECT count(*) FROM shortcuts WHERE profile=2").fetchone()==(0,)
+        assert db.execute("SELECT profile FROM profile_order").fetchall()==[(1,)]
         assert not db.execute("SELECT * FROM workspace_selection").fetchall()
         assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
         db.close()

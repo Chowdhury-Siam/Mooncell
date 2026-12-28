@@ -47,11 +47,10 @@ class PanelNavigationTest {
             }
         }
         NativeCore.path=ctx.filesDir.resolve("browser.sqlite").absolutePath
-        val name=NativeCore.list("profiles").first{it.getLong("id")==1L}.getString("name")
         val fixture=(NativeCore.call("new_tab","profile" to 1L,"url" to "about:blank","activate" to true) as Number).toLong()
         try{
             ActivityScenario.launch(MainActivity::class.java).use{
-                tap(name)
+                tap("Manage profiles")
                 await("Your profiles")
                 await("New profile name")
                 tap("Close page")

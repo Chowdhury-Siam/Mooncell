@@ -1,5 +1,5 @@
 #define AppName "Mooncell"
-#define AppVersion "0.8.19"
+#define AppVersion "0.8.21"
 #ifndef PublishDir
   #define PublishDir "..\..\artifacts\windows"
 #endif

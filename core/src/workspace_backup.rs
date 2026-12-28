@@ -21,7 +21,7 @@ const TABLES: &[(&str, &str, &str)] = &[
     ("settings","preferences","SELECT profile,key,value FROM preferences"),
     ("filters","filter_lists","SELECT profile,rules FROM filter_lists"),
     ("filters","filter_subscriptions","SELECT profile,url,body,updated FROM filter_subscriptions"),
-    ("downloads","downloads","SELECT id,profile,name,status,received,total FROM downloads ORDER BY id"),
+    ("downloads","downloads","SELECT d.id,d.profile,d.name,d.status,d.received,d.total,COALESCE(x.source,''),COALESCE(x.final_url,''),COALESCE(x.mime,''),COALESCE(x.server,''),COALESCE(x.connections,0),COALESCE(x.limit_kib,0) FROM downloads d LEFT JOIN download_details x ON d.id=x.id ORDER BY d.id"),
 ];
 fn rows(db:&Connection,sql:&str)->Result<Value>{
     let mut stmt=db.prepare(sql)?;
@@ -179,7 +179,15 @@ fn restore_snapshot(db:&Connection,v:&Value,req:&Value,created:&mut Vec<PathBuf>
     if has("downloads"){for r in arr(v,"downloads")?{
         let previous=string(r,3)?;let status=if previous=="Completed"{"Completed (file not restored)"}else if previous=="In progress"||previous=="Paused"||previous=="Queued"{"Interrupted"}else{previous};
         tx.execute("INSERT INTO downloads(profile,name,path,status,received,total) VALUES(?,?, '',?,?,?)",params![mapped(&profiles,r,1)?,string(r,2)?,status,num(r,4)?,num(r,5)?])?;
-        if downloads.insert(num(r,0)?,tx.last_insert_rowid()).is_some(){return Err("Duplicate download".into())}
+        let id=tx.last_insert_rowid();
+        if downloads.insert(num(r,0)?,id).is_some(){return Err("Duplicate download".into())}
+        // Older backup rows end at total; the added columns are optional.
+        if r.as_array().is_some_and(|a|a.len()>6){
+            if r.as_array().unwrap().len()!=12{return Err("Invalid download details".into())}
+            let source=string(r,6)?;let final_url=string(r,7)?;
+            if (!source.is_empty()&&!portable_url(source))||(!final_url.is_empty()&&!portable_url(final_url)){return Err("Unsafe download URL".into())}
+            tx.execute("INSERT INTO download_details(id,source,final_url,mime,server,connections,limit_kib) VALUES(?,?,?,?,?,?,?)",params![id,source,final_url,super::download_text(string(r,8)?),super::download_text(string(r,9)?),num(r,10)?.clamp(0,4),num(r,11)?.clamp(0,102400)])?;
+        }
     }}
     if has("files")&&has("downloads"){
         let root=PathBuf::from(str_arg(req,"download_root")?);fs::create_dir_all(&root)?;

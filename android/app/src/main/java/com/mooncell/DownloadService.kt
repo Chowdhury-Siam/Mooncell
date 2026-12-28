@@ -14,7 +14,7 @@ class DownloadService: Service() {
     private fun notification(): Notification = Notification.Builder(this,"downloads")
         .setSmallIcon(android.R.drawable.stat_sys_download)
         .setContentTitle("Mooncell downloads")
-        .setContentText("Transfers in progress: ${Downloads.count()}")
+        .setContentText("Active: ${(Downloads.count()-Downloads.queuedCount()).coerceAtLeast(0)} · Queued: ${Downloads.queuedCount().coerceAtLeast(0)}")
         .setOngoing(true).setOnlyAlertOnce(true)
         .setContentIntent(PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
         .build()

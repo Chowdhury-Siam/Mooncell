@@ -1,4 +1,4 @@
-# Mooncell v0.8.16 backup and restore
+# Mooncell v0.8.19 backup and restore
 
 Profile display order is included in complete workspace backups. Existing profiles retain their order on merge; imported profiles are appended in backed-up order.
 
@@ -31,3 +31,6 @@ For bounded memory use, the encoded envelope is limited to 64 MiB, plaintext to 
 ## Verification
 
 Run `cargo test --manifest-path core/Cargo.toml` and the **Native runtime smoke tests** workflow. Core tests check multi-profile mapping, tab order and ownership, selection, history, selective export, isolated file restoration, factory replacement across reopen, password validation, and transactional rollback. Android CI includes FFI export/preview/restore. Windows smoke includes a synthetic isolated cookie transfer. A physical device/runtime is still needed for actual website login persistence, animation quality, RAM/battery measurements and force-stop behavior after a restore.
+
+
+The device-local app-lock credential is deliberately excluded from portable backups; restoring browser data cannot disable or overwrite the lock on the destination. Set up a new app lock after a fresh installation.

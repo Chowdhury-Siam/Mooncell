@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import java.io.File
 import kotlin.concurrent.thread
 import android.widget.Toast
@@ -275,8 +277,27 @@ class MainActivity : ComponentActivity() {
     private var switching by mutableStateOf(false)
     private data class BrowserPrompt(val title:String,val message:String,val positive:String,val negative:String,val accept:()->Unit,val deny:()->Unit)
     private var browserPrompt by mutableStateOf<BrowserPrompt?>(null)
+    private data class DownloadPrompt(val url:String,val name:String,val size:Long,val mime:String,val authenticated:Boolean,val accept:(String,String?,Long)->Unit)
+    private var downloadPrompt by mutableStateOf<DownloadPrompt?>(null)
+    private fun copyDownloadLink(value:String){
+        if(value.isBlank())return
+        val clip=android.content.ClipData.newPlainText("Download link",value)
+        clip.description.extras=android.os.PersistableBundle().apply{putBoolean("android.content.extra.IS_SENSITIVE",true)}
+        getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(clip)
+        notifyUser("Link copied")
+    }
+    private fun pastedLink():String=getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+    private fun manualDownloadPrompt(owner:Long,privateMode:Boolean,url:String="",name:String="",total:Long=0){
+        if(browserPrompt!=null||downloadPrompt!=null||backupBusy)return
+        downloadPrompt=DownloadPrompt(url,name,total,"",false){chosen,filename,hint->
+            if(profile==owner&&(selected?.privateMode==true)==privateMode)safe{
+                require(settings.optString("https_only")!="true"||chosen.startsWith("https://")){"HTTPS-only navigation is enabled"}
+                Downloads.startUrl(this,owner,privateMode,chosen,null,null,null,{null},filename,hint){}
+            }
+        }
+    }
     private fun showBrowserPrompt(title:String,message:String,positive:String,negative:String="Cancel",deny:()->Unit={},accept:()->Unit){
-        if(browserPrompt!=null||backupBusy){deny();return}
+        if(browserPrompt!=null||downloadPrompt!=null||backupBusy){deny();return}
         browserPrompt=BrowserPrompt(title,message,positive,negative,accept,deny)
     }
     private var backupPassword by mutableStateOf("")
@@ -288,7 +309,7 @@ class MainActivity : ComponentActivity() {
     private var replaceEmpty by mutableStateOf(false)
     private fun clearWorkspacePreview(){workspacePreview=null;workspaceFile=null}
     private fun workspaceSections()=JSONArray(backupChoices.filterValues{it}.keys.toList())
-    private fun backupReady()= !backupBusy&&browserPrompt==null&&pendingPermission==null&&pendingFile==null&&!Downloads.active()&&!subscriptionBusy&&tabs.none{it.privateMode}&&backupPassword.length>=8
+    private fun backupReady()= !backupBusy&&browserPrompt==null&&downloadPrompt==null&&pendingPermission==null&&pendingFile==null&&!Downloads.active()&&!subscriptionBusy&&tabs.none{it.privateMode}&&backupPassword.length>=8
     private val workspaceExport=registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){uri->
         if(uri!=null&&backupReady()){
             val password=backupPassword;backupPassword="";val sections=workspaceSections();backupBusy=true
@@ -475,7 +496,7 @@ class MainActivity : ComponentActivity() {
     private fun lockNow(){
         if(!appLockEnabled)return
         lockGeneration++;appLocked=true;panel="";overview=false
-        browserPrompt?.deny?.invoke();browserPrompt=null
+        browserPrompt?.deny?.invoke();browserPrompt=null;downloadPrompt=null
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
     }
 
@@ -557,7 +578,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent:Intent) {super.onNewIntent(intent);if(switching||backupBusy)return;setIntent(intent);if(!appLocked)safe{handleIntent(intent)}}
     private fun handleIntent(intent:Intent){if(intent.action==Intent.ACTION_VIEW){val url=intent.dataString.orEmpty();if(url.startsWith("http://")||url.startsWith("https://")){requestNewTab(url);setIntent(Intent(this,MainActivity::class.java))}}}
     private fun canSwitchProfile():Boolean {
-        if(backupBusy||browserPrompt!=null||pendingFile!=null||pendingPermission!=null){notifyUser("Finish the active prompt or backup first");return false}
+        if(backupBusy||browserPrompt!=null||downloadPrompt!=null||pendingFile!=null||pendingPermission!=null){notifyUser("Finish the active prompt or backup first");return false}
         if(tabs.any{it.privateMode}){notifyUser("Close private tabs before switching profiles");return false}
         return true
     }
@@ -688,15 +709,19 @@ class MainActivity : ComponentActivity() {
                 (resultMsg.obj as WebView.WebViewTransport).webView=next;resultMsg.sendToTarget();select(child);return true
             }
         }
-        w.setDownloadListener{url,agent,disposition,mime,_->
-            if(selected===tab&&(url.startsWith("https://")||url.startsWith("http://"))){
-                showBrowserPrompt("Download file?",url,"Download"){
-                    if(selected===tab)safe{
+        w.setDownloadListener{url,agent,disposition,mime,length->
+            if(selected===tab&&Downloads.validLink(url)&&!appLocked){
+                if(browserPrompt!=null||downloadPrompt!=null||backupBusy)return@setDownloadListener
+                val originalName=Downloads.fileName(url,disposition,mime)
+                downloadPrompt=DownloadPrompt(url,originalName,length.coerceAtLeast(0),mime.orEmpty(),true){chosen,filename,hint->
+                    if(selected===tab&&profile==p)safe{
+                        val unchanged=chosen==url
+                        require(tab.settings.optString("https_only")!="true"||chosen.startsWith("https://")){"HTTPS-only navigation is enabled"}
                         val cookies=WebViewCompat.getProfile(w).cookieManager
-                        Downloads.startUrl(this,p,tab.privateMode,url,agent,disposition,mime,{target->cookies.getCookie(target)}){
+                        Downloads.startUrl(this,p,tab.privateMode,chosen,if(unchanged)agent else null,if(unchanged)disposition else null,if(unchanged)mime else null,{target->if(unchanged)cookies.getCookie(target) else null},filename,hint){
                             if(!isDestroyed&&profile==p&&panel=="downloads"&&selected?.privateMode==tab.privateMode)records=Downloads.list(p,tab.privateMode)
                         }
-                        notifyUser("Download started")
+                        notifyUser("Download added to queue")
                     }
                 }
             }else if(selected===tab)notifyUser("This download type is not supported")
@@ -823,7 +848,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun swipeTab(direction:Int){
         val tab=selected?:return
-        if(switching||backupBusy||browserPrompt!=null||pendingFile!=null||pendingPermission!=null)return
+        if(switching||backupBusy||browserPrompt!=null||downloadPrompt!=null||pendingFile!=null||pendingPermission!=null)return
         if(tab.privateMode){
             val local=tabs.filter{it.privateMode}.sortedByDescending{it.pinned}
             local.getOrNull(local.indexOf(tab)+direction)?.let{select(it)}
@@ -846,7 +871,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onDestroy(){
-        browserPrompt?.deny?.invoke();browserPrompt=null
+        browserPrompt?.deny?.invoke();browserPrompt=null;downloadPrompt=null
         foreground=false;maintenanceHandler.removeCallbacks(maintenanceTick)
         pendingPermission?.invoke(false);pendingFile?.onReceiveValue(null)
         allLive().forEach{dispose(it)}
@@ -1159,7 +1184,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun AddressBar(){
         val focus=LocalFocusManager.current
         val keyboard=LocalSoftwareKeyboardController.current
-        var editing by remember{mutableStateOf(false)}
+        var editing by remember(selected?.owner,selected?.id){mutableStateOf(false)}
         val finishEditing={focus.clearFocus();keyboard?.hide();editing=false;Unit}
         val addressColor by animateColorAsState(if(editing)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,tween(140),label="address focus")
         Surface(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=6.dp).mooncellEnter(Unit).animateContentSize(),shape=RoundedCornerShape(if(editing)22.dp else 28.dp),color=addressColor){
@@ -1174,12 +1199,15 @@ class MainActivity : ComponentActivity() {
                 if(editing){
                     val requester=remember{FocusRequester()}
                     var acquired by remember{mutableStateOf(false)}
-                    BasicTextField(value=address,onValueChange={address=it},singleLine=true,textStyle=MaterialTheme.typography.bodyLarge.copy(color=MaterialTheme.colorScheme.onSurface),cursorBrush=SolidColor(MaterialTheme.colorScheme.primary),
+                    // A new edit session starts with the entire current URL selected.
+                    // Keep subsequent selection/IME changes instead of selecting on each recomposition.
+                    var input by remember{mutableStateOf(TextFieldValue(address,selection=TextRange(0,address.length)))}
+                    BasicTextField(value=input,onValueChange={input=it;address=it.text},singleLine=true,textStyle=MaterialTheme.typography.bodyLarge.copy(color=MaterialTheme.colorScheme.onSurface),cursorBrush=SolidColor(MaterialTheme.colorScheme.primary),
                         modifier=Modifier.weight(1f).padding(horizontal=8.dp,vertical=12.dp).focusRequester(requester).onFocusChanged{if(it.isFocused)acquired=true else if(acquired)editing=false},
-                        keyboardOptions=KeyboardOptions(imeAction=ImeAction.Go),keyboardActions=KeyboardActions(onGo={val value=address;finishEditing();navigate(value)}),
-                        decorationBox={inner->Box(contentAlignment=Alignment.CenterStart){if(address.isEmpty())Text("Search or type URL",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1);inner()}})
+                        keyboardOptions=KeyboardOptions(imeAction=ImeAction.Go),keyboardActions=KeyboardActions(onGo={val value=input.text;finishEditing();navigate(value)}),
+                        decorationBox={inner->Box(contentAlignment=Alignment.CenterStart){if(input.text.isEmpty())Text("Search or type URL",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1);inner()}})
                     LaunchedEffect(Unit){requester.requestFocus();keyboard?.show()}
-                    ChromeButton("forward","Go",{val value=address;finishEditing();navigate(value)})
+                    ChromeButton("forward","Go",{val value=input.text;finishEditing();navigate(value)})
                 }else{
                     Box(Modifier.weight(1f).clickable{editing=true}.padding(horizontal=8.dp,vertical=12.dp).semantics{
                         customActions=listOf(CustomAccessibilityAction("Previous tab"){safe{swipeTab(-1)};true},CustomAccessibilityAction("Next tab"){safe{swipeTab(1)};true})
@@ -1412,7 +1440,7 @@ class MainActivity : ComponentActivity() {
                     "settingsAbout" -> {
                         ChromeSection("App"){
                             ChromeRow("Default browser","Android system settings","settings"){safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))}}
-                            ChromeRow("Version","0.8.19","info",enabled=false){}
+                            ChromeRow("Version","0.8.21","info",enabled=false){}
                         }
                     }
                     "shortcuts" -> {
@@ -1532,13 +1560,88 @@ class MainActivity : ComponentActivity() {
                 }
     }
 
+    private fun downloadSetting(key:String,value:String){
+        NativeCore.call("set_setting","profile" to profile,"key" to key,"value" to value);settings=NativeCore.call("settings","profile" to profile) as JSONObject
+    }
+    @Composable private fun DownloadControls(){
+        val connections=settings.optString("download_connections","4")
+        val cap=settings.optString("download_limit_kib","0")
+        var custom by remember(profile,cap){mutableStateOf(cap)}
+        Text("Maximum connections per public download",style=MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
+            (1..4).forEach{n->FilterChip(connections==n.toString(),{safe{downloadSetting("download_connections",n.toString())}},label={Text(n.toString())})}
+        }
+        Text("Speed limit per managed download",style=MaterialTheme.typography.titleSmall)
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(5.dp)){
+            listOf("0" to "Unlimited","256" to "256 KiB/s","1024" to "1 MiB/s","5120" to "5 MiB/s").forEach{(value,label)->
+                FilterChip(cap==value,{safe{downloadSetting("download_limit_kib",value)}},label={Text(label)})
+            }
+        }
+        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
+            OutlinedTextField(custom,{custom=it.filter(Char::isDigit).take(6)},label={Text("Custom KiB/s (0 = unlimited)")},singleLine=true,modifier=Modifier.weight(1f))
+            TextButton(enabled=custom.toLongOrNull()?.let{it in 0L..102400L}==true,onClick={safe{downloadSetting("download_limit_kib",custom.toLong().toString())}}){Text("Save")}
+        }
+        Text("Applies to new or resumed managed transfers. Capped transfers use one connection; private and authenticated transfers remain single-stream.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+
+    @Composable private fun DownloadPromptDialog(prompt:DownloadPrompt){
+        var url by remember(prompt){mutableStateOf(prompt.url)}
+        var name by remember(prompt){mutableStateOf(prompt.name)}
+        var editedName by remember(prompt){mutableStateOf(false)}
+        var result by remember(prompt){mutableStateOf<Downloads.Probe?>(null)}
+        var checking by remember(prompt){mutableStateOf(false)}
+        var checkedUrl by remember(prompt){mutableStateOf("")}
+        var message by remember(prompt){mutableStateOf("")}
+        var advanced by remember(prompt){mutableStateOf(false)}
+        val scope=rememberCoroutineScope()
+        val unchanged=url.trim()==prompt.url
+        val metadata=result.takeIf{checkedUrl==url.trim()}
+        val length=metadata?.size?:if(unchanged)prompt.size else 0L
+        val mime=metadata?.mime?:if(unchanged)prompt.mime else ""
+        val server=Downloads.host(metadata?.url?:url)
+        fun change(value:String){url=value;message="";result=null;if(!editedName)name=if(value.trim()==prompt.url)prompt.name else if(Downloads.validLink(value.trim()))Downloads.fileName(value.trim(),null,null)else ""}
+        AlertDialog(onDismissRequest={downloadPrompt=null},shape=RoundedCornerShape(30.dp),
+            icon={Icon(chromeIcon("downloads"),null)},title={Text("Download file")},
+            text={Column(Modifier.heightIn(max=460.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                OutlinedTextField(url,{change(it)},label={Text("Direct download link")},modifier=Modifier.fillMaxWidth(),minLines=2,maxLines=3)
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                    TextButton(enabled=url.isNotBlank(),onClick={copyDownloadLink(url)}){Text("Copy")}
+                    TextButton(onClick={change(pastedLink().trim())}){Text("Paste")}
+                    TextButton(enabled=Downloads.validLink(url.trim())&&!checking,onClick={
+                        val value=url.trim();if(settings.optString("https_only")=="true"&&!value.startsWith("https://")){message="HTTPS-only navigation is enabled";return@TextButton};checking=true;message=""
+                        scope.launch{try{val info=withContext(Dispatchers.IO){Downloads.probe(value)};if(url.trim()==value){result=info;checkedUrl=value;if(!editedName&&!unchanged)name=info.name}}
+                        catch(e:kotlinx.coroutines.CancellationException){throw e}
+                        catch(e:Exception){if(url.trim()==value)message=e.message?:"Size unavailable"}finally{checking=false}}
+                    }){Text(if(checking)"Checking…" else "Check size")}
+                }
+                OutlinedTextField(name,{name=it;editedName=true},label={Text("File name")},singleLine=true,modifier=Modifier.fillMaxWidth())
+                Surface(shape=RoundedCornerShape(20.dp),color=MaterialTheme.colorScheme.surfaceContainerHigh,modifier=Modifier.fillMaxWidth()){
+                    Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                        Text("Size: "+if(length>0)android.text.format.Formatter.formatFileSize(this@MainActivity,length) else "Unknown until server responds")
+                        Text("Server: "+server)
+                        if(mime.isNotBlank())Text("Type: "+mime,style=MaterialTheme.typography.bodySmall)
+                        metadata?.server?.takeIf{it.isNotBlank()}?.let{Text("Server software: "+it,style=MaterialTheme.typography.bodySmall)}
+                    }
+                }
+                if(message.isNotBlank())Text(message,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.error)
+                if(prompt.authenticated&&!unchanged)Text("Edited links use a new public request without website cookies.",style=MaterialTheme.typography.bodySmall)
+                TextButton(onClick={advanced=!advanced}){Text(if(advanced)"Hide transfer settings" else "Transfer settings")}
+                AnimatedVisibility(advanced){Column(verticalArrangement=Arrangement.spacedBy(5.dp)){DownloadControls()}}
+            }},
+            confirmButton={Button(enabled=Downloads.validLink(url.trim())&&name.isNotBlank()&&(settings.optString("https_only")!="true"||url.trim().startsWith("https://")),onClick={
+                val value=url.trim();val filename=if(!prompt.authenticated||editedName||!unchanged&&name.isNotBlank())name else null
+                downloadPrompt=null;prompt.accept(value,filename,length)
+            }){Text("Download")}},dismissButton={TextButton(onClick={downloadPrompt=null}){Text("Cancel")}})
+    }
+
     @Composable private fun DownloadManagerPage(){
         val privateMode=selected?.privateMode==true
         val owner=profile
         var query by remember(owner,privateMode){mutableStateOf("")}
         var category by remember(owner,privateMode){mutableStateOf("All")}
-        var addLink by remember(owner,privateMode){mutableStateOf(false)}
-        var link by remember(owner,privateMode){mutableStateOf("")}
+        var showOptions by remember(owner,privateMode){mutableStateOf(false)}
+        var sort by remember(owner,privateMode){mutableStateOf("Newest")}
+        var detail by remember(owner,privateMode){mutableStateOf<JSONObject?>(null)}
         val rates=remember(owner,privateMode){mutableStateMapOf<Long,Long>()}
         LaunchedEffect(owner,privateMode){
             val previous=mutableMapOf<Long,Long>();var timestamp=android.os.SystemClock.elapsedRealtime()
@@ -1572,7 +1675,8 @@ class MainActivity : ComponentActivity() {
                         Text(size(rate)+"/s",style=MaterialTheme.typography.headlineMedium,fontWeight=FontWeight.Bold)
                         Text("$running active · $pending queued · $completed completed",style=MaterialTheme.typography.bodyMedium)
                     }
-                    ChromeButton("add","Add direct download",{addLink=!addLink})
+                    ChromeButton("settings","Download settings",{showOptions=!showOptions})
+                    ChromeButton("add","Add direct download",{manualDownloadPrompt(owner,privateMode)})
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
                     FilledTonalButton(enabled=activeRows.any{it.optBoolean("can_resume")&&it.optString("status")=="In progress"},onClick={Downloads.pauseProfile(activeRows.filter{it.optBoolean("can_resume")}.map{it.getLong("id")})}){Text("Pause resumable")}
@@ -1582,24 +1686,35 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        AnimatedVisibility(addLink){
-            Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-                OutlinedTextField(link,{link=it},label={Text("Direct HTTP(S) file URL")},singleLine=true,modifier=Modifier.fillMaxWidth())
-                Text("Public links only; website-authenticated downloads should be started from the page.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                Button(enabled=link.startsWith("https://")||link.startsWith("http://"),onClick={safe{
-                    require(settings.optString("https_only")!="true"||link.trim().startsWith("https://")){"HTTPS-only navigation is enabled"}
-                    Downloads.startUrl(this@MainActivity,owner,privateMode,link.trim(),null,null,null,{null}){}
-                    link="";addLink=false
-                }},modifier=Modifier.fillMaxWidth()){Text("Add to queue")}
-            }
+        AnimatedVisibility(showOptions){Column(verticalArrangement=Arrangement.spacedBy(8.dp)){DownloadControls()}}
+        detail?.let{saved->
+            val item=records.firstOrNull{it.optLong("id")==saved.optLong("id")}?:saved
+            val source=item.optString("source");val finalUrl=item.optString("final_url")
+            AlertDialog(onDismissRequest={detail=null},shape=RoundedCornerShape(28.dp),title={Text("Download details")},text={
+                Column(Modifier.heightIn(max=440.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                    Text(item.optString("name"),style=MaterialTheme.typography.titleMedium)
+                    Text("Size: "+if(item.optLong("total")>0)size(item.optLong("total"))else "Unknown")
+                    Text("Server: "+Downloads.host(finalUrl.ifBlank{source}))
+                    Text("Type: "+item.optString("mime").ifBlank{"Unknown"})
+                    item.optString("server").takeIf{it.isNotBlank()}?.let{Text("Server software: "+it)}
+                    if(source.isNotBlank()){OutlinedTextField(source,{},readOnly=true,label={Text("Original direct link")},modifier=Modifier.fillMaxWidth(),maxLines=4);TextButton(onClick={copyDownloadLink(source)}){Text("Copy link")}}
+                    if(finalUrl.isNotBlank()&&finalUrl!=source){OutlinedTextField(finalUrl,{},readOnly=true,label={Text("Final redirected link")},modifier=Modifier.fillMaxWidth(),maxLines=4);TextButton(onClick={copyDownloadLink(finalUrl)}){Text("Copy final link")}}
+                    if(source.isBlank())Text("Link not recorded for this older download.")
+                    if(item.optInt("connections")>0)Text("Connection limit: ${item.optInt("connections")} · Speed limit: "+if(item.optLong("limit_kib")>0)"${item.optLong("limit_kib")} KiB/s" else "Unlimited")
+                    Text("Editing or retrying a link creates a new public download; existing files and partial data are kept.",style=MaterialTheme.typography.bodySmall)
+                }
+            },confirmButton={TextButton(onClick={detail=null;manualDownloadPrompt(owner,privateMode,source,item.optString("name"),item.optLong("total"))}){Text("Edit / retry link")}},dismissButton={TextButton(onClick={detail=null}){Text("Close")}})
         }
         OutlinedTextField(query,{query=it},label={Text("Find downloads")},singleLine=true,modifier=Modifier.fillMaxWidth(),leadingIcon={Icon(chromeIcon("search"),null)})
         Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
             listOf("All","Active","Paused","Completed","Failed").forEach{filter->FilterChip(category==filter,{category=filter},label={Text(filter)})}
         }
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+            listOf("Newest","Name","Size","Status").forEach{value->FilterChip(sort==value,{sort=value},label={Text(value)})}
+        }
         val shown=records.filter{item->
             val state=item.optString("status")
-            (query.isBlank()||item.optString("name").contains(query,true))&&when(category){
+            (query.isBlank()||item.optString("name").contains(query,true)||item.optString("source").contains(query,true)||item.optString("final_url").contains(query,true))&&when(category){
                 "Active"->state in listOf("In progress","Queued")
                 "Paused"->state in listOf("Paused","Interrupted")
                 "Completed"->state=="Completed"
@@ -1607,8 +1722,9 @@ class MainActivity : ComponentActivity() {
                 else->true
             }
         }
-        if(shown.isEmpty())Text("No matching downloads",style=MaterialTheme.typography.bodyMedium)
-        shown.forEach{item->key(item.getLong("id")){
+        val sorted=when(sort){"Name"->shown.sortedBy{it.optString("name").lowercase()};"Size"->shown.sortedByDescending{it.optLong("total")};"Status"->shown.sortedBy{it.optString("status")};else->shown.sortedByDescending{if(privateMode)-it.optLong("id") else it.optLong("id")}}
+        if(sorted.isEmpty())Text("No matching downloads",style=MaterialTheme.typography.bodyMedium)
+        sorted.forEach{item->key(item.getLong("id")){
             val id=item.getLong("id");val state=item.optString("status");val received=item.optLong("received");val total=item.optLong("total");val speed=rates[id]?:0L
             val progress=if(total>0)(received.toFloat()/total).coerceIn(0f,1f) else 0f
             Surface(shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.surfaceContainer,modifier=Modifier.fillMaxWidth().animateContentSize()){
@@ -1618,7 +1734,9 @@ class MainActivity : ComponentActivity() {
                         Text(item.optString("name"),style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis)
                         if(total>0)Text("${(progress*100).toInt()}%",style=MaterialTheme.typography.labelMedium)
                     }
-                    Text(state+" · "+size(received)+(if(total>0)" / "+size(total) else ""),style=MaterialTheme.typography.bodySmall)
+                    Text(state+" · "+size(received)+(if(total>0)" / "+size(total) else " / Unknown size"),style=MaterialTheme.typography.bodySmall)
+                    val source=item.optString("source");val host=Downloads.host(item.optString("final_url").ifBlank{source})
+                    if(source.isNotBlank())Text(host,style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     if(state=="In progress"){
                         if(total>0)LinearProgressIndicator(progress={progress},modifier=Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth())
                         val eta=if(speed>0&&total>received)(total-received)/speed else -1
@@ -1626,6 +1744,8 @@ class MainActivity : ComponentActivity() {
                     }
                     if(state=="Paused"&&total>0)LinearProgressIndicator(progress={progress},modifier=Modifier.fillMaxWidth())
                     Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                        TextButton(onClick={detail=item}){Text("Details")}
+                        if(source.isNotBlank())TextButton(onClick={copyDownloadLink(source)}){Text("Copy link")}
                         if(state in listOf("In progress","Queued"))TextButton(onClick={Downloads.cancel(id)}){Text("Cancel")}
                         if(item.optBoolean("can_resume")&&state=="In progress")TextButton(onClick={Downloads.pause(id)}){Text("Pause")}
                         if(item.optBoolean("can_resume")&&state in listOf("Paused","Interrupted","Failed"))TextButton(onClick={safe{Downloads.resume(this@MainActivity,owner,id){}}}){Text("Resume")}
@@ -1763,6 +1883,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        downloadPrompt?.let{DownloadPromptDialog(it)}
         browserPrompt?.let{prompt->
             AlertDialog(onDismissRequest={browserPrompt=null;prompt.deny()},shape=RoundedCornerShape(30.dp),
                 icon={Icon(chromeIcon(if(prompt.positive=="Delete"||prompt.positive=="Clear")"delete" else if(prompt.positive=="Download")"downloads" else "privacy"),null)},

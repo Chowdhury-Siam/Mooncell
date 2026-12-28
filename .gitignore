@@ -9,3 +9,5 @@ windows/NativeBrowser/native/*.dll
 artifacts/
 *.jks
 *.keystore
+*.p12
+*.pfx

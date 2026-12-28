@@ -11,6 +11,7 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 
 - Public stable releases require a permanently signed Android APK and a verified pinned certificate fingerprint; temporary debug APKs remain CI-only.
 - Existing APKs signed with a different key still require the original signing key, or a one-time backup, reinstall and restore. See [release signing setup](docs/RELEASING.md).
+- The one-time **Setup Android Signing** workflow can generate and configure the permanent signing identity without installing local tools. It requires a temporary scoped GitHub token and strong backup password, and never overwrites an existing key.
 - No browser feature changes relative to v0.8.15.
 
 ## v0.8.15 — Global tab strip

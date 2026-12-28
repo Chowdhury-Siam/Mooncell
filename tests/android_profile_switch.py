@@ -44,12 +44,30 @@ def tap(label):
     assert len(bounds) == 4, node.attrib
     shell("input", "tap", str((bounds[0] + bounds[2]) // 2), str((bounds[1] + bounds[3]) // 2))
 
+def tap_tab(label):
+    # Locate the strip using the two fixed controls; scroll horizontally if needed.
+    for attempt in range(5):
+        root=ui()
+        node=locate(root,label)
+        if node is not None:
+            tap(label)
+            return
+        left=locate(root,"Manage profiles")
+        right=locate(root,"All tabs")
+        assert left is not None and right is not None, "Missing global tab strip"
+        a=list(map(int,re.findall(r"\d+",left.get("bounds",""))))
+        b=list(map(int,re.findall(r"\d+",right.get("bounds",""))))
+        y=(a[1]+a[3])//2
+        start,end=(a[2]+8,b[0]-8) if attempt<2 else (b[0]-8,a[2]+8)
+        shell("input","swipe",str(start),str(y),str(end),str(y),"250")
+    tap(label)
+
 def pid():
     return shell("pidof", PACKAGE).strip()
 
 def wait_browser(profile, old_pid=None):
     def check(root):
-        if locate(root, profile) is None or locate(root, "Profiles") is not None or locate(root, "Open tab in") is not None:
+        if locate(root, "Active tab, " + profile) is None or locate(root, "Profiles") is not None or locate(root, "Open tab in") is not None:
             return False
         activities = shell("dumpsys", "activity", "activities")
         if not any(("mResumedActivity" in line or "topResumedActivity" in line) and PACKAGE in line and "MainActivity" in line for line in activities.splitlines()):
@@ -64,7 +82,7 @@ def main():
     shell("pm", "clear", PACKAGE)
     shell("am", "start", "-W", "-n", PACKAGE + "/.MainActivity", timeout=60)
     personal_pid = wait_browser("Personal")
-    tap("Personal")
+    tap("Manage profiles")
     tap("New profile name")
     shell("input", "text", "WorkTest")
     shell("input", "keyevent", "4")
@@ -72,8 +90,7 @@ def main():
     work_pid = wait_browser("WorkTest")
     assert work_pid == personal_pid, "Blank profile creation restarted Mooncell"
     print("PASS: creating blank profile kept browser process", flush=True)
-    tap("WorkTest")
-    tap("Personal")
+    tap_tab("Tab, Personal")
     next_pid = wait_browser("Personal")
     assert next_pid == work_pid, "Blank profile switch restarted Mooncell"
     print("PASS: switching blank profiles kept browser process", flush=True)
@@ -87,14 +104,17 @@ def main():
     tap("Search or type URL")
     shell("input", "text", "http://127.0.0.1:9/mooncell-smoke")
     tap("Go")
-    wait_ui(lambda root: locate(root, "WorkTest"), "browser after navigation")
-    tap("WorkTest")
-    tap("Personal")
+    wait_ui(lambda root: locate(root, "Active tab, WorkTest"), "browser after navigation")
+    tap_tab("Tab, Personal")
     assert wait_browser("Personal")==target_pid, "Active profile switch restarted Mooncell"
-    tap("Personal")
-    tap("WorkTest")
+    tap_tab("Tab, WorkTest, Start page")
+    assert wait_browser("WorkTest")==target_pid, "Returning to first Work tab restarted Mooncell"
+    wait_ui(lambda root: locate(root, "Search or type URL"), "first Work start page")
+    # Only the second Work tab is inactive; select it directly from the strip.
+    tap_tab("Tab, WorkTest")
+    wait_ui(lambda root:locate(root,"http://127.0.0.1:9/mooncell-smoke"),"second Work tab")
     assert wait_browser("WorkTest")==target_pid, "Returning to warm profile restarted Mooncell"
-    print("PASS: live profile switches keep browser process", flush=True)
+    print("PASS: global tab strip selects exact tabs across and within profiles", flush=True)
     shell("am","force-stop",PACKAGE)
     shell("am","start","-W","-n",PACKAGE+"/.MainActivity",timeout=60)
     wait_browser("WorkTest")

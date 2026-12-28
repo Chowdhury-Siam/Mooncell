@@ -46,5 +46,32 @@ class ReleasePlanTests(unittest.TestCase):
             self.assertTrue(mod.release_exists("v0.8.9"))
 
 
+
+class SigningTests(unittest.TestCase):
+    def test_signer_pin(self):
+        spec = importlib.util.spec_from_file_location("verify_android_signer", ROOT / "scripts/verify_android_signer.py")
+        signer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(signer)
+        expected = "ab" * 32
+        report = "Signer #1 certificate SHA-256 digest: " + expected + "\n"
+        self.assertEqual(signer.verify(report, ":".join(["AB"] * 32)), expected)
+        for wrong in ("", "cd" * 32, "abc"):
+            with self.assertRaises(ValueError):
+                signer.verify(report, wrong)
+        with self.assertRaises(ValueError):
+            signer.verify(report + report.replace("#1", "#2"), expected)
+        with self.assertRaises(ValueError):
+            signer.verify("No certificate", expected)
+
+    def test_stable_release_never_publishes_debug_apk(self):
+        workflow = (ROOT / ".github/workflows/build.yml").read_text()
+        publish = workflow.split("      - name: Prepare release files", 1)[1]
+        self.assertNotIn("Mooncell-Android-arm64-debug", publish)
+        self.assertIn("signing-sha256.txt", publish)
+        self.assertIn("exit 1", publish)
+        self.assertIn("apksigner\" verify --print-certs", workflow)
+        self.assertIn("vars.ANDROID_SIGNING_CERT_SHA256", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-# Mooncell v0.8.15 backup and restore
+# Mooncell v0.8.16 backup and restore
 
 Profile display order is included in complete workspace backups. Existing profiles retain their order on merge; imported profiles are appended in backed-up order.
 

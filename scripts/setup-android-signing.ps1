@@ -14,9 +14,9 @@ if (-not (Get-Command keytool -ErrorAction SilentlyContinue)) { throw 'Install a
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'Install GitHub CLI or use the manual setup in docs/RELEASING.md.' }
 & gh auth status
 if ($LASTEXITCODE -ne 0) { throw 'Run gh auth login first.' }
-$json = & gh variable list --repo $Repository --limit 1000 --json name,value
+$json = & gh api --paginate --slurp "repos/$Repository/actions/variables?per_page=100"
 if ($LASTEXITCODE -ne 0) { throw 'Cannot read repository variables. Check repository access.' }
-$pin = @($json | ConvertFrom-Json | Where-Object { $_.name -eq 'ANDROID_SIGNING_CERT_SHA256' })
+$pin = @(($json | ConvertFrom-Json) | ForEach-Object { $_.variables } | Where-Object { $_.name -eq 'ANDROID_SIGNING_CERT_SHA256' })
 $Keystore = [IO.Path]::GetFullPath($Keystore)
 if ($Create -and (Test-Path -LiteralPath $Keystore)) { throw 'Keystore already exists. Refusing to overwrite it; rerun without -Create.' }
 if ($Create -and $pin.Count -gt 0) { throw 'Repository already has a signing certificate pin. Use the matching existing keystore.' }

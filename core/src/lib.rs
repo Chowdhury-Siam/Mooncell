@@ -3,6 +3,7 @@ mod backup;
 mod workspace_backup;
 mod filters;
 mod advanced;
+mod app_lock;
 use serde_json::{json, Value};
 use std::{ffi::{c_char, CStr, CString}, panic::catch_unwind};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -13,7 +14,11 @@ fn open(path: &str) -> Result<Connection> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     // Schema is installed once per database, not on every address/title event.
     let installed:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
-    if installed>=3{return Ok(db)}
+    if installed>=4{return Ok(db)}
+    if installed==3{
+        db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS app_lock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),salt BLOB NOT NULL,digest BLOB NOT NULL,failures INTEGER NOT NULL DEFAULT 0,retry_after INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS history_profile_url ON history(profile,url,id); PRAGMA user_version=4; COMMIT;")?;
+        return Ok(db)
+    }
     db.execute_batch("PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS profile_order(profile INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,position INTEGER NOT NULL);
@@ -32,6 +37,8 @@ fn open(path: &str) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS download_resume(id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,url TEXT NOT NULL,etag TEXT NOT NULL,partial TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS tabs_profile ON tabs(profile,id);
         CREATE INDEX IF NOT EXISTS history_profile ON history(profile,id);
+        CREATE INDEX IF NOT EXISTS history_profile_url ON history(profile,url,id);
+        CREATE TABLE IF NOT EXISTS app_lock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),salt BLOB NOT NULL,digest BLOB NOT NULL,failures INTEGER NOT NULL DEFAULT 0,retry_after INTEGER NOT NULL DEFAULT 0);
         INSERT INTO profiles(name) SELECT 'Personal' WHERE NOT EXISTS(SELECT 1 FROM profiles);")?;
     // Remove only the retired sync metadata, never the actual profiles,
     // preferences, bookmarks or tabs. Backups keep their original format.
@@ -39,7 +46,7 @@ fn open(path: &str) -> Result<Connection> {
     if version<1 {
         db.execute_batch("BEGIN IMMEDIATE; DROP TABLE IF EXISTS sync_pending; DROP TABLE IF EXISTS sync_state; PRAGMA user_version=1; COMMIT;")?;
     }
-    db.pragma_update(None,"user_version",3)?;
+    db.pragma_update(None,"user_version",4)?;
     Ok(db)
 }
 fn str_arg<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -83,12 +90,13 @@ fn resolve(input: &str, engine: &str, custom: &str) -> String {
     u.into()
 }
 fn rows(db: &Connection, sql: &str, p: i64) -> Result<Value> {
-    let mut stmt = db.prepare(sql)?;
+    let mut stmt = db.prepare_cached(sql)?;
     let values = stmt.query_map([p], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"url":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!(values))
 }
+fn default_preference(key:&str)->String{ match key {"search"=>"duckduckgo","theme"=>"system","tracking"=>"true","ad_block"=>"false","advanced_block"=>"false","javascript"=>"true","tab_limit"=>"3","https_only"=>"false","toolbar"=>"bottom","passwords"=>"false",_=>""}.into() }
 fn preference(db:&Connection,p:i64,key:&str)->Result<String>{
-    Ok(db.query_row("SELECT value FROM preferences WHERE profile=? AND key=?",params![p,key],|r|r.get(0)).optional()?.unwrap_or_else(|| match key {"search"=>"duckduckgo","theme"=>"system","tracking"=>"true","ad_block"=>"false","advanced_block"=>"false","javascript"=>"true","tab_limit"=>"3","https_only"=>"false","toolbar"=>"bottom","passwords"=>"false",_=>""}.into()))
+    Ok(db.prepare_cached("SELECT value FROM preferences WHERE profile=? AND key=?")?.query_row(params![p,key],|r|r.get(0)).optional()?.unwrap_or_else(||default_preference(key)))
 }
 fn valid_setting(key:&str,value:&str)->bool {
     match key {
@@ -106,12 +114,12 @@ fn web_url(value:&str)->bool {
     value.len()<=8192 && url::Url::parse(value).is_ok_and(|u|matches!(u.scheme(),"http"|"https")&&u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none())
 }
 fn tabs(db:&Connection,p:i64)->Result<Value>{
-    let mut stmt=db.prepare("SELECT t.id,t.url,t.title,COALESCE(m.group_name,''),COALESCE(m.pinned,0) FROM tabs t LEFT JOIN tab_meta m ON m.tab=t.id LEFT JOIN tab_order o ON o.tab=t.id WHERE t.profile=? ORDER BY COALESCE(m.pinned,0) DESC,o.position IS NULL,o.position,t.id")?;
+    let mut stmt=db.prepare_cached("SELECT t.id,t.url,t.title,COALESCE(m.group_name,''),COALESCE(m.pinned,0) FROM tabs t LEFT JOIN tab_meta m ON m.tab=t.id LEFT JOIN tab_order o ON o.tab=t.id WHERE t.profile=? ORDER BY COALESCE(m.pinned,0) DESC,o.position IS NULL,o.position,t.id")?;
     let values=stmt.query_map([p],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"url":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"group":r.get::<_,String>(3)?,"pinned":r.get::<_,i64>(4)?!=0})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!(values))
 }
 fn all_tabs(db:&Connection)->Result<Value>{
-    let mut stmt=db.prepare("SELECT t.id,t.profile,p.name,t.url,t.title,COALESCE(m.group_name,''),COALESCE(m.pinned,0),COALESCE(w.tab=t.id,0) FROM tabs t JOIN profiles p ON p.id=t.profile LEFT JOIN tab_meta m ON m.tab=t.id LEFT JOIN tab_order o ON o.tab=t.id LEFT JOIN workspace_selection w ON w.singleton=1 ORDER BY COALESCE(m.pinned,0) DESC,o.position IS NULL,o.position,t.id")?;
+    let mut stmt=db.prepare_cached("SELECT t.id,t.profile,p.name,t.url,t.title,COALESCE(m.group_name,''),COALESCE(m.pinned,0),COALESCE(w.tab=t.id,0) FROM tabs t JOIN profiles p ON p.id=t.profile LEFT JOIN tab_meta m ON m.tab=t.id LEFT JOIN tab_order o ON o.tab=t.id LEFT JOIN workspace_selection w ON w.singleton=1 ORDER BY COALESCE(m.pinned,0) DESC,o.position IS NULL,o.position,t.id")?;
     let values=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"profile":r.get::<_,i64>(1)?,"profile_name":r.get::<_,String>(2)?,"url":r.get::<_,String>(3)?,"title":r.get::<_,String>(4)?,"group":r.get::<_,String>(5)?,"pinned":r.get::<_,bool>(6)?,"active":r.get::<_,bool>(7)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!(values))
 }
@@ -129,6 +137,7 @@ fn downloads(db:&Connection,p:i64)->Result<Value>{
 fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
     let op = str_arg(v,"op")?;
     match op {
+        "app_lock_status"|"app_lock_verify"|"app_lock_set"|"app_lock_disable"=>app_lock::dispatch(db,v),
         "search_engines" => Ok(json!(SEARCH_ENGINES.iter().map(|(id,name,_,_)|json!({"id":id,"name":name})).collect::<Vec<_>>())),
         "resolve" => {
             let input=str_arg(v,"input")?;
@@ -217,8 +226,12 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                 "settings" => {
                     let mut result=serde_json::Map::new();
                     for key in ["search","custom_search","theme","tracking","ad_block","advanced_block","javascript","tab_limit","https_only","homepage","toolbar","passwords"] {
-                        result.insert(key.into(),json!(preference(db,p,key)?));
-                    } Ok(Value::Object(result))
+                        result.insert(key.into(),json!(default_preference(key)));
+                    }
+                    let mut stmt=db.prepare_cached("SELECT key,value FROM preferences WHERE profile=?")?;
+                    let rows=stmt.query_map([p],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                    for row in rows{let (key,value)=row?;if result.contains_key(&key){result.insert(key,json!(value));}}
+                    Ok(Value::Object(result))
                 }
                 "set_setting" => {
                     let key=str_arg(v,"key")?;let value=str_arg(v,"value")?;
@@ -258,7 +271,7 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                 }
                 "download_resume_clear" => {db.execute("DELETE FROM download_resume WHERE id IN (SELECT id FROM downloads WHERE profile=? AND id=?)",params![p,int_arg(v,"id")?])?;Ok(json!(true))}
                 "download_remove" => { db.execute("DELETE FROM downloads WHERE profile=? AND id=?",params![p,int_arg(v,"id")?])?;Ok(json!(true)) }
-                "downloads_recover" => { db.execute("UPDATE downloads SET status='Interrupted' WHERE profile=? AND status='In progress'",[p])?;Ok(json!(true)) }
+                "downloads_recover" => { db.execute("UPDATE downloads SET status='Interrupted' WHERE profile=? AND status IN ('In progress','Queued')",[p])?;Ok(json!(true)) }
                 "export_backup" => backup::export(db,p,str_arg(v,"password")?),
                 "import_backup" => backup::import(db,p,str_arg(v,"backup")?,str_arg(v,"password")?),
 
@@ -292,13 +305,16 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                     let id = int_arg(v,"id")?;
                     let url = str_arg(v,"url")?;
                     let title = str_arg(v,"title")?;
-                    let changed = db.execute("UPDATE tabs SET url=?,title=? WHERE profile=? AND id=?",params![url,title,p,id])?;
-                    if changed != 0 && v["visit"].as_bool()==Some(true) && (url.starts_with("https://") || url.starts_with("http://")) {
-                        db.execute("INSERT INTO history(profile,url,title) VALUES(?,?,?)",params![p,url,title])?;
-                    } else if changed != 0 && !title.is_empty() {
-                        db.execute("UPDATE history SET title=? WHERE id=(SELECT id FROM history WHERE profile=? AND url=? ORDER BY id DESC LIMIT 1)",params![title,p,url])?;
+                    let tx=db.unchecked_transaction()?;
+                    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tabs WHERE profile=? AND id=?)",params![p,id],|r|r.get(0))?;
+                    if !exists{return Ok(json!(false))}
+                    tx.execute("UPDATE tabs SET url=?,title=? WHERE profile=? AND id=? AND (url<>? OR title<>?)",params![url,title,p,id,url,title])?;
+                    if v["visit"].as_bool()==Some(true) && (url.starts_with("https://") || url.starts_with("http://")) {
+                        tx.execute("INSERT INTO history(profile,url,title) VALUES(?,?,?)",params![p,url,title])?;
+                    } else if !title.is_empty() {
+                        tx.execute("UPDATE history SET title=? WHERE id=(SELECT id FROM history WHERE profile=? AND url=? ORDER BY id DESC LIMIT 1) AND title<>?",params![title,p,url,title])?;
                     }
-                    Ok(json!(changed != 0))
+                    tx.commit()?;Ok(json!(true))
                 }
                 "history" => rows(db,"SELECT id,url,title FROM history WHERE profile=? ORDER BY id DESC LIMIT 500",p),
                 "shortcuts" => rows(db,"SELECT id,url,title FROM shortcuts WHERE profile=? ORDER BY id",p),
@@ -320,10 +336,29 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
         }
     }
 }
+// Each checked-out connection is exclusively owned by the caller. Limit the
+// idle pool; no global database mutex is held while a query or backup runs.
+static DB_POOL:std::sync::Mutex<Vec<(String,Connection)>>=std::sync::Mutex::new(Vec::new());
+fn call_db(path:&str,v:&Value)->Result<Value>{
+    if !std::path::Path::new(path).is_absolute() || !path.ends_with("browser.sqlite"){return dispatch(&open(path)?,v)}
+    let cached={
+        let mut pool=DB_POOL.lock().unwrap_or_else(|e|e.into_inner());
+        pool.iter().rposition(|(name,_)|name==path).map(|index|pool.swap_remove(index).1)
+    };
+    let db=match cached{Some(db)=>db,None=>open(path)?};
+    db.set_prepared_statement_cache_capacity(32);
+    let result=dispatch(&db,v);
+    if result.is_ok()&&db.is_autocommit(){
+        let mut pool=DB_POOL.lock().unwrap_or_else(|e|e.into_inner());
+        if pool.len()>=4{pool.remove(0);}
+        pool.push((path.to_owned(),db));
+    }
+    result
+}
 fn call(path: &str, request: &str) -> String {
     let result = catch_unwind(|| -> Result<Value> {
         let v: Value = serde_json::from_str(request)?;
-        if v["op"].as_str().is_some_and(|op|op.starts_with("engine_")) {advanced::dispatch(&v)} else {dispatch(&open(path)?, &v)}
+        if v["op"].as_str().is_some_and(|op|op.starts_with("engine_")) {advanced::dispatch(&v)} else {call_db(path,&v)}
     });
     match result {
         Ok(Ok(v)) => json!({"ok":true,"value":v}).to_string(),
@@ -469,6 +504,13 @@ mod tests {
         }
         let _=std::fs::remove_file(path);
     }
+    #[test] fn v3_migration_preserves_workspace_and_adds_app_lock(){
+        let path=std::env::temp_dir().join(format!("mooncell-v3-{}.sqlite",rand::random::<u64>()));
+        let filename=path.to_str().unwrap();
+        {let db=open(filename).unwrap();db.execute_batch("INSERT INTO tabs(profile,url,title) VALUES(1,'https://example.org/','Saved'); DROP TABLE app_lock; DROP INDEX history_profile_url; PRAGMA user_version=3;").unwrap();}
+        {let db=open(filename).unwrap();assert_eq!(tabs(&db,1).unwrap()[0]["title"],"Saved");assert_eq!(app_lock::dispatch(&db,&json!({"op":"app_lock_status"})).unwrap(),false);}
+        let _=std::fs::remove_file(path);
+    }
     #[test] fn startup_migrates_v0_v1_v2_databases_without_losing_profiles_or_tabs(){
         for old_version in [0,1,2] {
             let path=std::env::temp_dir().join(format!("mooncell-schema-{}-{}.sqlite",std::process::id(),rand::random::<u64>()));
@@ -488,7 +530,7 @@ mod tests {
             }
             {
                 let db=open(filename).unwrap();
-                assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),3);
+                assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),4);
                 assert_eq!(db.query_row("SELECT COUNT(*) FROM profiles",[],|r|r.get::<_,i64>(0)).unwrap(),2);
                 assert_eq!(db.query_row("SELECT name FROM profiles WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"Work");
                 assert_eq!(db.query_row("SELECT title FROM tabs WHERE id=10 AND profile=2",[],|r|r.get::<_,String>(0)).unwrap(),"Saved");

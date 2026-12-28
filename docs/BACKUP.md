@@ -1,4 +1,4 @@
-# Mooncell v0.8.19 backup and restore
+# Mooncell v0.8.21 backup and restore
 
 Profile display order is included in complete workspace backups. Existing profiles retain their order on merge; imported profiles are appended in backed-up order.
 
@@ -24,7 +24,7 @@ There is no automatic cross-device sync. No private tabs or private engine profi
 
 The password-protected envelope uses AES-256-GCM with a random salt and nonce, PBKDF2-HMAC-SHA256 (600,000 rounds), and authenticated format identifier. Import validates authentication, row shapes, relational integrity and selected file references before confirmation. Import creates new profile IDs, remaps tabs and active selection, never merges source cookies into an existing profile. Existing names receive a unique `(restored N)` suffix on collision. The optional empty-factory replacement removes only a pristine default database profile; do not enable it if that profile has valuable engine-only site data.
 
-Database writes are transactional. Optional completed files are stored with generated safe names in the destination's downloads directory; newly created files are cleaned up on transaction failure. Native vault/cookie restoration happens only after the DB commit and is reported separately if the receiving OS/engine rejects records; this supplemental portion is not a distributed atomic transaction. Restore does not export temporary partial download files or resumable transfer credentials. Missing completed files retain history with a clear unavailable status.
+Database writes are transactional. Optional completed files are stored with generated safe names in the destination's downloads directory; newly created files are cleaned up on transaction failure. Native vault/cookie restoration happens only after the DB commit and is reported separately if the receiving OS/engine rejects records; this supplemental portion is not a distributed atomic transaction. Restore does not export temporary partial download files or saved range validators. The encrypted download-history backup can contain original and redirected HTTP(S) links, which may include expiring signed tokens; treat these backups as sensitive. Older backups without link details remain restorable. Missing completed files retain history with a clear unavailable status.
 
 For bounded memory use, the encoded envelope is limited to 64 MiB, plaintext to 32 MiB, and embedded completed download files to 12 MiB in total. Oversized backups fail explicitly, allowing the user to omit files or select fewer sections. No plaintext backup file is written.
 

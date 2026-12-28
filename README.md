@@ -1,4 +1,4 @@
-# Mooncell v0.8.15
+# Mooncell v0.8.16
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,12 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.16 — Android update signing
+
+- Public stable releases require a permanently signed Android APK and a verified pinned certificate fingerprint; temporary debug APKs remain CI-only.
+- Existing APKs signed with a different key still require the original signing key, or a one-time backup, reinstall and restore. See [release signing setup](docs/RELEASING.md).
+- No browser feature changes relative to v0.8.15.
 
 ## v0.8.15 — Global tab strip
 

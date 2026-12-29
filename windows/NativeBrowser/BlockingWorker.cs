@@ -24,21 +24,22 @@ internal static class BlockingWorker
     }
     internal static void Configure(long p,string source)=>queue.TryAdd(()=>Prepare(p,source));
     internal static void Clear(long p)=>queue.TryAdd(()=>{sources.Remove(p);recentlyUsed.Remove(p);Core.Call("engine_clear",("profile",p));});
-    internal static bool? Check(long p,string source,string url,string page,string kind,string method){
+    internal static async Task<bool?> CheckAsync(long p,string source,string url,string page,string kind,string method){
         var completion=new TaskCompletionSource<bool?>(TaskCreationOptions.RunContinuationsAsynchronously);
         if(!queue.TryAdd(()=>{
             if(completion.Task.IsCompleted)return;
-            try{Prepare(p,source);var result=Core.Call("engine_check",("profile",p),("url",url),("source",page),("type",kind),("method",method));
+            try{Prepare(p,source);if(completion.Task.IsCompleted)return;var result=Core.Call("engine_check",("profile",p),("url",url),("source",page),("type",kind),("method",method));
                 completion.TrySetResult(result.ValueKind is JsonValueKind.True or JsonValueKind.False?result.GetBoolean():null);
             }catch{completion.TrySetResult(null);}
         }))return null;
         // Avoid stalling navigation during the first filter compilation.
-        if(completion.Task.Wait(60))return completion.Task.Result;
-        completion.TrySetResult(null);return null;
+        try{return await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(60)).ConfigureAwait(false);}
+        catch(TimeoutException){completion.TrySetResult(null);return null;}
     }
     internal static async Task<JsonElement> Cosmetics(long p,string source,string url,JsonElement classes,JsonElement ids){
         var completion=new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if(!queue.TryAdd(()=>{try{Prepare(p,source);completion.TrySetResult(Core.Call("engine_cosmetic",("profile",p),("url",url),("classes",classes),("ids",ids)));}catch{completion.TrySetResult(default);}}))return default;
-        return await Task.WhenAny(completion.Task,Task.Delay(1000))==completion.Task?await completion.Task:default;
+        if(!queue.TryAdd(()=>{if(completion.Task.IsCompleted)return;try{Prepare(p,source);if(completion.Task.IsCompleted)return;completion.TrySetResult(Core.Call("engine_cosmetic",("profile",p),("url",url),("classes",classes),("ids",ids)));}catch{completion.TrySetResult(default);}}))return default;
+        try{return await completion.Task.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);}
+        catch(TimeoutException){completion.TrySetResult(default);return default;}
     }
 }

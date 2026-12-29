@@ -1,0 +1,155 @@
+name: Build or reuse native Rust library
+description: Cross-target release cache shared by build and runtime smoke workflows.
+inputs:
+  target:
+    description: Rust target triple.
+    required: true
+  cold:
+    description: Disable persistent caches for baseline measurements.
+    default: 'false'
+outputs:
+  cache-hit:
+    description: Exact native release binary was restored.
+    value: ${{ steps.validate.outputs.valid }}
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.target }}
+    - name: Identify compiler and build environment
+      id: compiler
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        # Include the hosted image revision for MSVC/SDK/CRT compatibility.
+        # Android cross-compiles against the exact pinned NDK.
+        fingerprint="$( { rustc -vV; cargo -V; echo "$TARGET"; if [[ "$RUNNER_OS" == Windows ]]; then echo "${ImageOS:-windows-2022}-${ImageVersion:-unknown}"; else echo 'ndk-28.2.13676358-api26'; fi; } | sha256sum | cut -d' ' -f1)"
+        echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+        echo "host-fingerprint=$( { rustc -vV; cargo -V; } | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+    - name: Restore exact unsigned Rust library
+      id: binary
+      if: inputs.cold != 'true'
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      with:
+        path: .ci-native/${{ inputs.target }}
+        key: mooncell-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ steps.compiler.outputs.fingerprint }}-${{ hashFiles('core/Cargo.toml', 'core/Cargo.lock', 'core/src/**', 'core/build.rs', 'core/.cargo/**', '.cargo/**', 'rust-toolchain*', '.github/actions/native-core/action.yml') }}
+    - name: Check restored library
+      id: validate
+      if: steps.binary.outputs.cache-hit == 'true'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        if [[ "$RUNNER_OS" == Windows ]]; then filename=browser_core.dll; else filename=libbrowser_core.so; fi
+        if (cd ".ci-native/$TARGET" && sha256sum -c native.sha256) && python scripts/verify_native_binary.py ".ci-native/$TARGET/$filename" "$TARGET"; then
+          echo "valid=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::Invalid cached library; recompiling. Delete this cache entry to repair future runs."
+          rm -rf ".ci-native/$TARGET"
+          echo "valid=false" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: Swatinem/rust-cache@v2
+      continue-on-error: true
+      if: inputs.cold != 'true' && steps.validate.outputs.valid != 'true'
+      with:
+        workspaces: core -> target
+        shared-key: mooncell-native-${{ inputs.target }}-${{ steps.compiler.outputs.fingerprint }}
+        cache-workspace-crates: 'true'
+        cache-bin: 'false'
+        save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    - uses: mozilla-actions/sccache-action@v0.0.11
+      id: sccache
+      continue-on-error: true
+      if: inputs.cold != 'true' && steps.validate.outputs.valid != 'true'
+    - name: Restore cargo-ndk executable
+      if: runner.os == 'Linux' && inputs.cold != 'true' && steps.validate.outputs.valid != 'true'
+      uses: actions/cache@v4
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/mooncell-cargo-ndk
+        key: mooncell-cargo-ndk-v1-${{ runner.os }}-${{ runner.arch }}-3.5.4-${{ steps.compiler.outputs.host-fingerprint }}
+    - name: Compile native library when needed
+      if: steps.validate.outputs.valid != 'true'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        COLD: ${{ inputs.cold }}
+        SCCACHE_GHA_ENABLED: 'on'
+        SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+        SCCACHE_READY: ${{ steps.sccache.outcome == 'success' }}
+        SCCACHE_GHA_VERSION: mooncell-native-v1-${{ inputs.target }}-${{ steps.compiler.outputs.fingerprint }}
+        CARGO_INCREMENTAL: '0'
+      run: |
+        set -euo pipefail
+        if [[ "$COLD" != true && "$SCCACHE_READY" == true ]]; then
+          # Probe the remote backend before wrapping any compiler. Temporary
+          # cache-service errors must not block a production build.
+          if sccache --start-server; then
+            export RUSTC_WRAPPER=sccache
+          else
+            echo "::warning::sccache unavailable; compiling directly."
+          fi
+          # cc-rs also recognizes RUSTC_WRAPPER=sccache for supported C/C++
+          # compilation, keeping cargo-ndk and MSVC compiler discovery intact.
+        fi
+        mkdir -p ".ci-native/$TARGET"
+        case "$TARGET" in
+          aarch64-linux-android|x86_64-linux-android)
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+            export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" NDK_HOME="$ANDROID_NDK_HOME"
+            if [[ "$TARGET" == aarch64-linux-android ]]; then abi=arm64-v8a; else abi=x86_64; fi
+            install_root="$RUNNER_TEMP/mooncell-cargo-ndk"
+            if [[ ! -x "$install_root/bin/cargo-ndk" ]]; then
+              cargo install cargo-ndk --version 3.5.4 --locked --root "$install_root"
+            fi
+            export PATH="$install_root/bin:$PATH"
+            # cargo-ndk supplies the cross compiler/linker; avoid overriding it
+            # with a host compiler. Rust compilation uses sccache when enabled.
+            (cd core && cargo ndk -t "$abi" -p 26 -o "$GITHUB_WORKSPACE/android/app/src/main/jniLibs" build --release --locked)
+            cp "android/app/src/main/jniLibs/$abi/libbrowser_core.so" ".ci-native/$TARGET/libbrowser_core.so"
+            ;;
+          x86_64-pc-windows-msvc)
+            cargo build --locked --manifest-path core/Cargo.toml --release --target "$TARGET"
+            cp "core/target/$TARGET/release/browser_core.dll" ".ci-native/$TARGET/browser_core.dll"
+            ;;
+          *) echo "Unsupported target: $TARGET" >&2; exit 1 ;;
+        esac
+        (cd ".ci-native/$TARGET"; if [[ "$RUNNER_OS" == Windows ]]; then sha256sum browser_core.dll; else sha256sum libbrowser_core.so; fi) > ".ci-native/$TARGET/native.sha256"
+    - name: Verify and stage native binary
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        case "$TARGET" in
+          aarch64-linux-android) abi=arm64-v8a ;;
+          x86_64-linux-android) abi=x86_64 ;;
+          x86_64-pc-windows-msvc)
+            python scripts/verify_native_binary.py ".ci-native/$TARGET/browser_core.dll" "$TARGET"
+            mkdir -p windows/NativeBrowser/native
+            cp ".ci-native/$TARGET/browser_core.dll" windows/NativeBrowser/native/
+            exit 0 ;;
+          *) exit 1 ;;
+        esac
+        python3 scripts/verify_native_binary.py ".ci-native/$TARGET/libbrowser_core.so" "$TARGET"
+        mkdir -p "android/app/src/main/jniLibs/$abi"
+        cp ".ci-native/$TARGET/libbrowser_core.so" "android/app/src/main/jniLibs/$abi/"
+    - name: Save exact unsigned native binary
+      if: inputs.cold != 'true' && steps.binary.outputs.cache-hit != 'true' && steps.binary.outputs.cache-primary-key != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: .ci-native/${{ inputs.target }}
+        key: ${{ steps.binary.outputs.cache-primary-key }}
+    - name: Native cache report
+      shell: bash
+      env:
+        HIT: ${{ steps.validate.outputs.valid }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        echo "Native library ($TARGET): ${HIT:-miss/disabled}" >> "$GITHUB_STEP_SUMMARY"
+        if command -v sccache >/dev/null 2>&1; then sccache --show-stats || true; fi

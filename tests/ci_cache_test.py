@@ -1,0 +1,92 @@
+"""Exercise change selection, native binary validation and benchmark comparison."""
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+import struct
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from ci_changes import select, changed_paths
+from verify_native_binary import verify
+from compare_ci import compare
+from publish_cache import manifest
+
+
+class ChangeSelection(unittest.TestCase):
+    def test_platforms(self):
+        self.assertEqual(select(["android/app/src/main/java/foo.kt"]), (True, False))
+        self.assertEqual(select(["windows/NativeBrowser/BrowserWindow.cs"]), (False, True))
+        self.assertEqual(select(["android/app/src/main/assets/blocker/element-picker.js"]), (True, True))
+        self.assertEqual(select(["core/src/lib.rs"]), (True, True))
+        self.assertEqual(select([".github/workflows/build.yml"]), (True, True))
+        self.assertEqual(select(["new-build-config"]), (True, True))
+        self.assertEqual(select(["docs/TESTING.md", "README.md"]), (False, False))
+        self.assertEqual(select(["README.md"], full=True), (True, True))
+        self.assertEqual(select(None), (True, True))
+    def test_missing_base(self):
+        self.assertIsNone(changed_paths("push", {"before": "0"*40}, "tip"))
+
+
+class NativeVerification(unittest.TestCase):
+    def test_elf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / "core.so"
+            data = bytearray(5000)
+            data[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<HH", data, 16, 3, 183)
+            p.write_bytes(data)
+            verify(p, "aarch64-linux-android")
+            with self.assertRaises(AssertionError):
+                verify(p, "x86_64-linux-android")
+            p.write_bytes(data[:64])
+            with self.assertRaises(AssertionError):
+                verify(p, "aarch64-linux-android")
+    def test_pe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder) / "core.dll"
+            data = bytearray(5000)
+            data[:2] = b"MZ"
+            struct.pack_into("<I", data, 60, 128)
+            data[128:132] = b"PE\0\0"
+            struct.pack_into("<H", data, 132, 0x8664)
+            struct.pack_into("<H", data, 150, 0x2000)
+            p.write_bytes(data)
+            verify(p, "x86_64-pc-windows-msvc")
+            with self.assertRaises(AssertionError):
+                verify(p, "aarch64-linux-android")
+
+
+class PublishIntegrity(unittest.TestCase):
+    def test_manifest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaises(ValueError):
+                manifest(root)
+            for name in ("Mooncell.exe", "browser_core.dll", "Mooncell.pri", "resources.pri", "Microsoft.UI.Xaml.dll"):
+                (root / name).write_bytes(b"unsigned")
+            before = manifest(root)
+            (root / "Mooncell.exe").write_bytes(b"changed")
+            self.assertNotEqual(before, manifest(root))
+
+
+class Timing(unittest.TestCase):
+    def run_data(self, seconds):
+        jobs = []
+        for name in ("core", "android", "windows"):
+            jobs.append(dict(name=name, conclusion="success", startedAt="2026-01-01T00:00:00Z",
+                             completedAt=f"2026-01-01T00:00:{seconds:02}Z", steps=[]))
+        return dict(headSha="abc", conclusion="success", jobs=jobs)
+    def test_comparison(self):
+        cold, warm = self.run_data(50), self.run_data(20)
+        self.assertEqual(list(compare(cold, warm))[0], ("core", 50, 20))
+        warm["conclusion"] = ""
+        self.assertEqual(len(list(compare(cold, warm, running_warm=True))), 3)
+        warm["headSha"] = "other"
+        with self.assertRaises(ValueError):
+            list(compare(cold, warm))
+
+
+if __name__ == "__main__":
+    unittest.main()

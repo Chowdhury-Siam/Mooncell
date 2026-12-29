@@ -1,0 +1,527 @@
+[
+  {
+    "group": "Appearance",
+    "key": "theme",
+    "label": "Theme",
+    "kind": "choice",
+    "default": "legacy",
+    "choices": [
+      "legacy",
+      "system",
+      "light",
+      "dark",
+      "amoled"
+    ]
+  },
+  {
+    "group": "Appearance",
+    "key": "color_mode",
+    "label": "Accent source",
+    "kind": "choice",
+    "default": "dynamic",
+    "choices": [
+      "dynamic",
+      "custom"
+    ]
+  },
+  {
+    "group": "Appearance",
+    "key": "accent",
+    "label": "Custom accent",
+    "kind": "color",
+    "default": "#62AD75"
+  },
+  {
+    "group": "Appearance",
+    "key": "background",
+    "label": "Background color",
+    "kind": "color",
+    "default": ""
+  },
+  {
+    "group": "Appearance",
+    "key": "surface",
+    "label": "Surface color",
+    "kind": "color",
+    "default": ""
+  },
+  {
+    "group": "Appearance",
+    "key": "radius",
+    "label": "Corner radius",
+    "kind": "number",
+    "default": "24",
+    "min": 8,
+    "max": 36,
+    "step": 2
+  },
+  {
+    "group": "Appearance",
+    "key": "font",
+    "label": "Text scale (%)",
+    "kind": "number",
+    "default": "100",
+    "min": 85,
+    "max": 125,
+    "step": 5
+  },
+  {
+    "group": "Appearance",
+    "key": "density",
+    "label": "Interface density",
+    "kind": "choice",
+    "default": "comfortable",
+    "choices": [
+      "compact",
+      "comfortable",
+      "spacious"
+    ]
+  },
+  {
+    "group": "Appearance",
+    "key": "motion",
+    "label": "Chrome animation speed (%)",
+    "kind": "number",
+    "default": "100",
+    "min": 0,
+    "max": 150,
+    "step": 25
+  },
+  {
+    "group": "Toolbar",
+    "key": "toolbar_position",
+    "label": "Address bar position",
+    "kind": "choice",
+    "default": "legacy",
+    "choices": [
+      "legacy",
+      "top",
+      "bottom"
+    ]
+  },
+  {
+    "group": "Toolbar",
+    "key": "address_style",
+    "label": "Address bar shape",
+    "kind": "choice",
+    "default": "pill",
+    "choices": [
+      "pill",
+      "rounded",
+      "flat"
+    ]
+  },
+  {
+    "group": "Toolbar",
+    "key": "toolbar_size",
+    "label": "Toolbar size",
+    "kind": "choice",
+    "default": "standard",
+    "choices": [
+      "compact",
+      "standard",
+      "large"
+    ]
+  },
+  {
+    "group": "Toolbar",
+    "key": "toolbar_buttons",
+    "label": "Toolbar buttons",
+    "kind": "order",
+    "default": "default",
+    "choices": [
+      "home",
+      "back",
+      "forward",
+      "reload",
+      "bookmarks",
+      "downloads",
+      "profiles",
+      "tabs",
+      "menu"
+    ],
+    "required": [
+      "menu"
+    ]
+  },
+  {
+    "group": "Toolbar",
+    "key": "scroll_hide",
+    "label": "Hide address bar when scrolling",
+    "kind": "choice",
+    "default": "off",
+    "choices": [
+      "off",
+      "down",
+      "always"
+    ]
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "strip_position",
+    "label": "Tab strip position",
+    "kind": "choice",
+    "default": "top",
+    "choices": [
+      "top",
+      "bottom"
+    ]
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "strip_visible",
+    "label": "Show tab strip",
+    "kind": "toggle",
+    "default": "true"
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "tab_style",
+    "label": "Tab style",
+    "kind": "choice",
+    "default": "standard",
+    "choices": [
+      "compact",
+      "standard",
+      "expanded"
+    ]
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "overview",
+    "label": "Tab overview",
+    "kind": "choice",
+    "default": "grid",
+    "choices": [
+      "grid",
+      "list"
+    ]
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "grid_columns",
+    "label": "Overview columns (0 = automatic)",
+    "kind": "number",
+    "default": "0",
+    "min": 0,
+    "max": 4,
+    "step": 1
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "preview_size",
+    "label": "Preview size",
+    "kind": "choice",
+    "default": "standard",
+    "choices": [
+      "small",
+      "standard",
+      "large"
+    ]
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "tab_titles",
+    "label": "Website titles",
+    "kind": "toggle",
+    "default": "true"
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "profile_labels",
+    "label": "Profile labels",
+    "kind": "toggle",
+    "default": "true"
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "favicons",
+    "label": "Live website favicons",
+    "kind": "toggle",
+    "default": "false"
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "profile_icon",
+    "label": "Profile symbol",
+    "kind": "text",
+    "default": "",
+    "limit": 8
+  },
+  {
+    "group": "Tabs & profiles",
+    "key": "profile_accent",
+    "label": "Profile badge color",
+    "kind": "color",
+    "default": ""
+  },
+  {
+    "group": "Start page",
+    "key": "start_mode",
+    "label": "Start page layout",
+    "kind": "choice",
+    "default": "normal",
+    "choices": [
+      "normal",
+      "blank"
+    ]
+  },
+  {
+    "group": "Start page",
+    "key": "logo",
+    "label": "Show Mooncell logo",
+    "kind": "toggle",
+    "default": "true"
+  },
+  {
+    "group": "Start page",
+    "key": "clock",
+    "label": "Show clock",
+    "kind": "toggle",
+    "default": "false"
+  },
+  {
+    "group": "Start page",
+    "key": "date",
+    "label": "Show date",
+    "kind": "toggle",
+    "default": "false"
+  },
+  {
+    "group": "Start page",
+    "key": "start_search",
+    "label": "Show search bar",
+    "kind": "toggle",
+    "default": "true"
+  },
+  {
+    "group": "Start page",
+    "key": "search_position",
+    "label": "Search bar position",
+    "kind": "choice",
+    "default": "center",
+    "choices": [
+      "top",
+      "center",
+      "bottom"
+    ]
+  },
+  {
+    "group": "Start page",
+    "key": "shortcuts",
+    "label": "Show shortcuts",
+    "kind": "toggle",
+    "default": "true"
+  },
+  {
+    "group": "Start page",
+    "key": "recent",
+    "label": "Show recent websites",
+    "kind": "toggle",
+    "default": "false"
+  },
+  {
+    "group": "Start page",
+    "key": "shortcut_columns",
+    "label": "Shortcut columns",
+    "kind": "number",
+    "default": "4",
+    "min": 2,
+    "max": 6,
+    "step": 1
+  },
+  {
+    "group": "Start page",
+    "key": "shortcut_size",
+    "label": "Shortcut size",
+    "kind": "choice",
+    "default": "standard",
+    "choices": [
+      "small",
+      "standard",
+      "large"
+    ]
+  },
+  {
+    "group": "Start page",
+    "key": "wall_color",
+    "label": "Start page background",
+    "kind": "color",
+    "default": ""
+  },
+  {
+    "group": "Start page",
+    "key": "wallpaper",
+    "label": "Local wallpaper",
+    "kind": "image",
+    "default": ""
+  },
+  {
+    "group": "Start page",
+    "key": "brightness",
+    "label": "Wallpaper brightness (%)",
+    "kind": "number",
+    "default": "100",
+    "min": 20,
+    "max": 100,
+    "step": 10
+  },
+  {
+    "group": "Start page",
+    "key": "blur",
+    "label": "Wallpaper blur (Android)",
+    "kind": "number",
+    "default": "0",
+    "min": 0,
+    "max": 16,
+    "step": 2
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "quick_actions",
+    "label": "Menu quick actions",
+    "kind": "order",
+    "default": "bookmarks,history,downloads",
+    "choices": [
+      "bookmarks",
+      "history",
+      "downloads",
+      "profiles",
+      "tabs",
+      "home",
+      "reload"
+    ],
+    "required": []
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "menu_actions",
+    "label": "Menu actions",
+    "kind": "order",
+    "default": "new_tab,private_tab,bookmark,tab_meta,extensions,backup,remote,subscriptions,site_block,settings,lock",
+    "choices": [
+      "new_tab",
+      "private_tab",
+      "bookmark",
+      "tab_meta",
+      "extensions",
+      "backup",
+      "remote",
+      "subscriptions",
+      "site_block",
+      "settings",
+      "lock"
+    ],
+    "required": [
+      "settings",
+      "lock"
+    ]
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "swipe_left",
+    "label": "Swipe address bar left",
+    "kind": "choice",
+    "default": "next_tab",
+    "choices": [
+      "none",
+      "next_tab",
+      "previous_tab",
+      "back",
+      "forward",
+      "menu",
+      "tabs",
+      "reload",
+      "home"
+    ]
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "swipe_right",
+    "label": "Swipe address bar right",
+    "kind": "choice",
+    "default": "previous_tab",
+    "choices": [
+      "none",
+      "next_tab",
+      "previous_tab",
+      "back",
+      "forward",
+      "menu",
+      "tabs",
+      "reload",
+      "home"
+    ]
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "long_press",
+    "label": "Long press address bar",
+    "kind": "choice",
+    "default": "none",
+    "choices": [
+      "none",
+      "next_tab",
+      "previous_tab",
+      "back",
+      "forward",
+      "menu",
+      "tabs",
+      "reload",
+      "home"
+    ]
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "double_tap",
+    "label": "Double tap address bar",
+    "kind": "choice",
+    "default": "none",
+    "choices": [
+      "none",
+      "next_tab",
+      "previous_tab",
+      "back",
+      "forward",
+      "menu",
+      "tabs",
+      "reload",
+      "home"
+    ]
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "haptics",
+    "label": "Haptic feedback",
+    "kind": "toggle",
+    "default": "true"
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "key_address",
+    "label": "Focus address (Ctrl + letter, Windows)",
+    "kind": "key",
+    "default": "L"
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "key_tab",
+    "label": "New tab (Ctrl + letter, Windows)",
+    "kind": "key",
+    "default": "T"
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "key_close",
+    "label": "Close tab (Ctrl + letter, Windows)",
+    "kind": "key",
+    "default": "W"
+  },
+  {
+    "group": "Menu & gestures",
+    "key": "key_reload",
+    "label": "Reload (Ctrl + letter, Windows)",
+    "kind": "key",
+    "default": "R"
+  }
+]

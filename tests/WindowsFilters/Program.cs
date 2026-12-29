@@ -111,3 +111,12 @@ Check(DownloadRanges.Batch(0,10L*1024*1024,2).Count==2,"configured two connectio
 Check(DownloadRanges.Batch(0,10L*1024*1024,1).Count==1,"single connection cap");
 Check(DownloadRanges.Batch(long.MaxValue-2,long.MaxValue).Single()==(long.MaxValue-2,long.MaxValue-1),"range overflow safe");
 Check(DownloadRanges.Strong("\"v1\"")&&!DownloadRanges.Strong("W/\"v1\"")&&!DownloadRanges.Strong(null),"strong validator required");
+
+// Profile drag geometry: switch at midpoint, maintain a stable ID sequence,
+ // handle rapid moves and return to the original slot without corrupting IDs.
+var profileOrder=new List<long>{1,2,3,4};
+Check(ProfileDragOrder.Slot(40,82,4)==0&&ProfileDragOrder.Slot(41,82,4)==1,"profile midpoint threshold");
+Check(ProfileDragOrder.Slot(-50,82,4)==0&&ProfileDragOrder.Slot(999,82,4)==3,"profile drag bounds");
+Check(ProfileDragOrder.Move(profileOrder,1,3)&&profileOrder.SequenceEqual(new long[]{2,3,4,1}),"profile drag across multiple slots");
+Check(ProfileDragOrder.Move(profileOrder,1,0)&&profileOrder.SequenceEqual(new long[]{1,2,3,4}),"profile drag back to origin");
+Check(!ProfileDragOrder.Move(profileOrder,999,2)&&!ProfileDragOrder.Move(profileOrder,1,-1),"profile drag rejects invalid slots");

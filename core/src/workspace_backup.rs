@@ -173,6 +173,22 @@ fn restore_snapshot(db:&Connection,v:&Value,req:&Value,created:&mut Vec<PathBuf>
         }
     }
     if has("settings"){for r in arr(v,"preferences")?{let key=string(r,1)?;let val=string(r,2)?;if !valid_setting(key,val){return Err("Unsupported setting in backup".into())}tx.execute("INSERT INTO preferences(profile,key,value) VALUES(?,?,?)",params![mapped(&profiles,r,0)?,key,val])?;}}
+    // A merge must not overwrite the destination's global chrome configuration.
+    // Materialize the imported global style into inherited imported profiles.
+    if has("settings")&&!remove_placeholder{
+        let preferences=arr(v,"preferences")?;
+        let source_global=preferences.iter().find(|r|r[1]=="ui_global").and_then(|r|r[2].as_str());
+        if let Some(global)=source_global {
+            for (&old,&new) in &profiles {
+                let independent=preferences.iter().any(|r|r[0].as_i64()==Some(old)&&r[1]=="ui_inherit"&&r[2]=="false");
+                if !independent{
+                    tx.execute("INSERT INTO preferences(profile,key,value) VALUES(?,'ui_profile',?) ON CONFLICT(profile,key) DO UPDATE SET value=excluded.value",params![new,global])?;
+                    tx.execute("INSERT INTO preferences(profile,key,value) VALUES(?,'ui_inherit','false') ON CONFLICT(profile,key) DO UPDATE SET value=excluded.value",[new])?;
+                }
+                tx.execute("DELETE FROM preferences WHERE profile=? AND key='ui_global'",[new])?;
+            }
+        }
+    }
     if has("filters"){for r in arr(v,"filter_lists")?{tx.execute("INSERT INTO filter_lists(profile,rules) VALUES(?,?)",params![mapped(&profiles,r,0)?,string(r,1)?])?;}
         for r in arr(v,"filter_subscriptions")?{let url=string(r,1)?;let body=string(r,2)?;if !web_url(url)||!url.starts_with("https://")||body.len()>2*1024*1024{return Err("Invalid filter subscription".into())}tx.execute("INSERT INTO filter_subscriptions(profile,url,body,updated) VALUES(?,?,?,?)",params![mapped(&profiles,r,0)?,url,body,num(r,3)?])?;}
     }
@@ -255,6 +271,24 @@ mod tests{
         let names=rows(&dst,"SELECT p.name FROM profiles p LEFT JOIN profile_order o ON o.profile=p.id ORDER BY o.position IS NULL,o.position,p.id").unwrap();
         assert_eq!(names,json!([["School"],["Personal"],["Work"]]));
         assert_eq!(dst.query_row("SELECT name FROM profiles ORDER BY id LIMIT 1",[],|r|r.get::<_,String>(0)).unwrap(),"Personal");
+    }
+    #[test] fn customization_roundtrip(){
+        let src=super::super::open(":memory:").unwrap();
+        src.execute("INSERT INTO profiles(id,name) VALUES(2,'Work')",[]).unwrap();
+        super::super::dispatch(&src,&json!({"op":"customization_save","profile":1,"scope":"global","values":{"theme":"amoled","toolbar_position":"bottom"}})).unwrap();
+        super::super::dispatch(&src,&json!({"op":"customization_save","profile":2,"scope":"profile","values":{"theme":"light","overview":"list"}})).unwrap();
+        super::super::dispatch(&src,&json!({"op":"customization_presets","profile":2,"presets":{"Daily":{"theme":"dark"}}})).unwrap();
+        let snap=snapshot(&src,&json!({})).unwrap();
+        for fresh in [true,false]{
+            let dst=super::super::open(":memory:").unwrap();
+            restore_snapshot(&dst,&snap,&json!({"replace_empty":fresh}),&mut vec![]).unwrap();
+            let work:i64=dst.query_row("SELECT id FROM profiles WHERE name='Work'",[],|r|r.get(0)).unwrap();
+            let personal:i64=dst.query_row("SELECT id FROM profiles WHERE name=?",[if fresh{"Personal"}else{"Personal (restored 1)"}],|r|r.get(0)).unwrap();
+            let data=super::super::dispatch(&dst,&json!({"op":"customization_get","profile":work})).unwrap();
+            assert_eq!(data["effective"]["overview"],"list");assert_eq!(data["presets"]["Daily"]["theme"],"dark");
+            let restored=super::super::dispatch(&dst,&json!({"op":"customization_get","profile":personal})).unwrap();
+            assert_eq!(restored["effective"]["theme"],"amoled");assert_eq!(restored["effective"]["toolbar_position"],"bottom");
+        }
     }
     #[test] fn roundtrip_isolation_and_rollback(){
         let src=super::super::open(":memory:").unwrap();

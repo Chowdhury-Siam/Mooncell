@@ -5,15 +5,64 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      cache_mode:
+        description: Use normal caches or measure a cold-cache baseline
+        type: choice
+        options: [normal, cold]
+        default: normal
+      cold_run_id:
+        description: Optional successful cold run ID to compare against this normal run
+        type: string
+        default: ''
 permissions:
   contents: read
+env:
+  CI_COLD: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_mode == 'cold' && 'true' || 'false' }}
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      android: ${{ steps.select.outputs.android }}
+      windows: ${{ steps.select.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: select
+        run: python3 scripts/ci_changes.py
   core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --manifest-path core/Cargo.toml
+      - uses: Swatinem/rust-cache@v2
+        continue-on-error: true
+        if: env.CI_COLD != 'true'
+        with:
+          workspaces: core -> target
+          shared-key: mooncell-core-tests
+          cache-workspace-crates: 'true'
+          cache-bin: 'false'
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        id: sccache
+        continue-on-error: true
+        if: env.CI_COLD != 'true'
+      - name: Rust unit tests
+        env:
+          CARGO_INCREMENTAL: '0'
+          SCCACHE_GHA_ENABLED: 'on'
+          SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+          SCCACHE_READY: ${{ steps.sccache.outcome == 'success' }}
+          SCCACHE_GHA_VERSION: mooncell-core-tests-v1
+        run: |
+          if [[ "$CI_COLD" != true && "$SCCACHE_READY" == true ]]; then
+            if sccache --start-server; then export RUSTC_WRAPPER=sccache
+            else echo "::warning::sccache unavailable; compiling directly."; fi
+          fi
+          cargo test --locked --manifest-path core/Cargo.toml
+      - run: python3 -m unittest discover -s tests -p 'ci_*_test.py'
       - run: python3 tests/workspace_persistence.py
       - run: python3 tests/release_plan_test.py
       - run: python3 tests/windows_packaging.py
@@ -28,7 +77,14 @@ jobs:
         with:
           dotnet-version: '8.0.x'
       - run: dotnet run --project tests/WindowsFilters/WindowsFilters.csproj
+      - name: Cache mode summary
+        if: always()
+        shell: bash
+        run: |
+          echo "Cache mode: ${{ env.CI_COLD == 'true' && 'cold' || 'normal' }}. Compare step timings with scripts/compare_ci.py." >> "$GITHUB_STEP_SUMMARY"
   android:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,25 +92,38 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install required Android SDK packages
-        run: bash scripts/setup-android-sdk.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/android-sdk
         with:
-          targets: aarch64-linux-android
-      - name: Compile shared Rust core for Android
-        working-directory: core
-        run: |
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          export NDK_HOME="$ANDROID_NDK_HOME"
-          cargo install cargo-ndk --version 3.5.4 --locked
-          cargo ndk -t arm64-v8a -p 26 -o "$GITHUB_WORKSPACE/android/app/src/main/jniLibs" build --release --locked
+          cold: ${{ env.CI_COLD }}
+      - uses: ./.github/actions/native-core
+        with:
+          target: aarch64-linux-android
+          cold: ${{ env.CI_COLD }}
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.5.0'
+          cache-disabled: ${{ env.CI_COLD == 'true' }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       - name: Assemble Android APK
         working-directory: android
-        run: gradle --no-daemon :app:assembleDebug :app:lintDebug
+        run: |
+          flags=(--configuration-cache)
+          if [[ "$CI_COLD" == true ]]; then flags+=(--no-build-cache); fi
+          # Some AGP/lint versions have configuration-cache limitations.
+          # Retry only a diagnosed configuration-cache incompatibility, not
+          # Kotlin compilation, lint findings, signing or other build errors.
+          set +e
+          gradle "${flags[@]}" :app:assembleDebug :app:lintDebug 2>&1 | tee "$RUNNER_TEMP/mooncell-gradle.log"
+          result=${PIPESTATUS[0]}
+          set -e
+          if (( result != 0 )); then
+            if grep -Eiq 'Configuration cache problems found in this build|Configuration cache state could not be cached|Could not [[:alpha:] ]+ configuration cache' "$RUNNER_TEMP/mooncell-gradle.log"; then
+              echo "::warning::Configuration cache incompatible; retrying without it."
+              gradle "${flags[@]:1}" --no-configuration-cache :app:assembleDebug :app:lintDebug
+            else
+              exit "$result"
+            fi
+          fi
       - name: Print complete Android lint report on failure
         if: failure()
         shell: bash
@@ -90,7 +159,8 @@ jobs:
           export BROWSER_KEYSTORE="$(mktemp "$RUNNER_TEMP/mooncell-release.XXXXXX.jks")"
           trap 'rm -f "$BROWSER_KEYSTORE"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$BROWSER_KEYSTORE"
-          gradle --no-daemon :app:assembleRelease
+          # Never persist signing configuration or signed APKs in build caches.
+          gradle --no-configuration-cache --no-build-cache :app:assembleRelease
           apk=app/build/outputs/apk/release/app-release.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" |
             python3 ../scripts/verify_android_signer.py > app/build/outputs/apk/release/signing-sha256.txt
@@ -98,6 +168,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Mooncell-Android-arm64-release
+          compression-level: 0
           path: |
             android/app/build/outputs/apk/release/app-release.apk
             android/app/build/outputs/apk/release/signing-sha256.txt
@@ -105,26 +176,71 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Mooncell-Android-arm64-debug
+          compression-level: 0
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+      - name: Cache mode summary
+        if: always()
+        shell: bash
+        run: |
+          echo "Cache mode: ${{ env.CI_COLD == 'true' && 'cold' || 'normal' }}. Compare step timings with scripts/compare_ci.py." >> "$GITHUB_STEP_SUMMARY"
   windows:
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Compile shared Rust core for Windows
+      - uses: ./.github/actions/native-core
+        with:
+          target: x86_64-pc-windows-msvc
+          cold: ${{ env.CI_COLD }}
+      - name: Identify Windows SDK and .NET environment
+        id: win-env
         shell: pwsh
         run: |
-          cargo build --locked --manifest-path core/Cargo.toml --release --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force windows/NativeBrowser/native | Out-Null
-          Copy-Item core/target/x86_64-pc-windows-msvc/release/browser_core.dll windows/NativeBrowser/native/
+          $id = "$env:ImageOS-$env:ImageVersion-$(dotnet --version)"
+          "id=$id" >> $env:GITHUB_OUTPUT
+      - name: Restore NuGet packages
+        if: env.CI_COLD != 'true'
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ~/.nuget/packages
+          key: mooncell-nuget-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.win-env.outputs.id }}-${{ hashFiles('windows/**/*.csproj', 'windows/**/packages.lock.json', '**/NuGet.Config', '**/Directory.Build.*', '**/Directory.Packages.props', '**/global.json') }}
+      - name: Restore exact unsigned Windows publish
+        id: win-publish
+        if: env.CI_COLD != 'true'
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: |
+            artifacts/windows
+            artifacts/windows-cache-manifest.json
+          key: mooncell-win-publish-v1-${{ runner.arch }}-${{ steps.win-env.outputs.id }}-${{ hashFiles('windows/NativeBrowser/**', 'android/app/src/main/assets/blocker/element-picker.js', '**/Directory.Build.*', '**/Directory.Packages.props', '**/NuGet.Config', '**/global.json', '.github/workflows/build.yml', 'scripts/publish_cache.py') }}
+      - name: Validate cached Windows publish
+        id: publish-valid
+        if: steps.win-publish.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          python scripts/publish_cache.py verify artifacts/windows artifacts/windows-cache-manifest.json
+          if ($LASTEXITCODE -eq 0) {
+            "valid=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Warning "Invalid cached publish; rebuilding. Delete the cache entry to repair future runs."
+            Remove-Item artifacts/windows -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item artifacts/windows-cache-manifest.json -Force -ErrorAction SilentlyContinue
+            "valid=false" >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+      - name: Windows publish cache status
+        shell: pwsh
+        run: |
+          "Unsigned Windows publish exact hit: ${{ steps.publish-valid.outputs.valid }}" >> $env:GITHUB_STEP_SUMMARY
       - name: Publish Windows application
+        if: steps.publish-valid.outputs.valid != 'true'
         run: dotnet publish windows/NativeBrowser/NativeBrowser.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -o artifacts/windows
       - name: Bundle and verify Windows prerequisites
         shell: pwsh
@@ -150,6 +266,18 @@ jobs:
           if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?i)(CN|O)=Microsoft Corporation(,|$)') {
             throw "WebView2 bootstrapper Microsoft signature verification failed"
           }
+      - name: Record unsigned Windows publish integrity
+        if: env.CI_COLD != 'true' && steps.win-publish.outputs.cache-hit != 'true' && steps.win-publish.outputs.cache-primary-key != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        run: python scripts/publish_cache.py write artifacts/windows artifacts/windows-cache-manifest.json
+      - name: Save unsigned Windows publish
+        if: env.CI_COLD != 'true' && steps.win-publish.outputs.cache-hit != 'true' && steps.win-publish.outputs.cache-primary-key != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            artifacts/windows
+            artifacts/windows-cache-manifest.json
+          key: ${{ steps.win-publish.outputs.cache-primary-key }}
       - name: Optional Windows executable signing
         if: github.event_name != 'pull_request'
         shell: pwsh
@@ -285,13 +413,20 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Mooncell-Windows-installer
+          compression-level: 0
           path: artifacts/installer/*.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: Mooncell-Windows-x64
+          compression-level: 1
           path: artifacts/windows/
           if-no-files-found: error
+      - name: Cache mode summary
+        if: always()
+        shell: bash
+        run: |
+          echo "Cache mode: ${{ env.CI_COLD == 'true' && 'cold' || 'normal' }}. Compare step timings with scripts/compare_ci.py." >> "$GITHUB_STEP_SUMMARY"
   release:
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [core, android, windows]
@@ -312,6 +447,7 @@ jobs:
         if: steps.plan.outputs.publish == 'true'
         with:
           path: release-artifacts
+          pattern: '{Mooncell-Android-arm64-release,Mooncell-Windows-installer,Mooncell-Windows-x64}'
       - name: Prepare release files
         if: steps.plan.outputs.publish == 'true'
         run: |
@@ -325,7 +461,7 @@ jobs:
           cp "$android_release/app-release.apk" dist/Mooncell-Android-arm64-release.apk
           cp "$android_release/signing-sha256.txt" dist/Mooncell-Android-signing-sha256.txt
           cp release-artifacts/Mooncell-Windows-installer/*.exe dist/
-          (cd release-artifacts/Mooncell-Windows-x64 && zip -qr ../../dist/Mooncell-Windows-x64.zip .)
+          (cd release-artifacts/Mooncell-Windows-x64 && zip -q -1 -r ../../dist/Mooncell-Windows-x64.zip .)
       - name: Publish stable release
         if: steps.plan.outputs.publish == 'true'
         env:
@@ -337,3 +473,23 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Mooncell $RELEASE_TAG" --generate-notes \
             --prerelease=false --draft=false
+  benchmark:
+    if: github.event_name == 'workflow_dispatch' && inputs.cache_mode == 'normal' && inputs.cold_run_id != ''
+    needs: [core, android, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare actual cold and warm job durations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COLD_RUN_ID: ${{ inputs.cold_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$COLD_RUN_ID" =~ ^[0-9]+$ ]]
+          echo '### Cold vs warm CI durations' >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/compare_ci.py "$COLD_RUN_ID" "$GITHUB_RUN_ID" --running-warm | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

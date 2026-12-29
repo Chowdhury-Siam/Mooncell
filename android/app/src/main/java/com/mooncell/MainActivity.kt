@@ -109,6 +109,7 @@ private class Tab(val id: Long, initialUrl: String, initialTitle: String, val pr
     var owner=1L
     var settings=JSONObject()
     @Volatile var sourceUrl=initialUrl
+    val blockedRequests=java.util.concurrent.atomic.AtomicLong()
     var back by mutableStateOf(false)
     var group by mutableStateOf(initialGroup)
     var pinned by mutableStateOf(initialPinned)
@@ -238,34 +239,38 @@ class MainActivity : ComponentActivity() {
         refreshOverview();overview=true
     }
     private val configuredBlockers=mutableSetOf<Long>()
-    private fun updateBlocker(){
-        configuredBlockers.add(profile)
-        val configured=settings.optString("ad_block")=="true"
-        val rules=if(configured)NativeCore.call("filter_get","profile" to profile) as JSONObject else JSONObject()
-        val advanced=if(configured&&settings.optString("advanced_block")=="true")NativeCore.call("filter_bundle","profile" to profile) as String else null
-        WebBlocking.configure(profile,configured,rules,advanced)
+    private fun updateBlocker(owner:Long=profile){
+        configuredBlockers.add(owner)
+        val prefs=if(owner==profile)settings else NativeCore.call("settings","profile" to owner) as JSONObject
+        val configured=prefs.optString("ad_block")=="true"
+        val rules=if(configured)NativeCore.call("filter_get","profile" to owner) as JSONObject else JSONObject()
+        val advanced=if(configured&&prefs.optString("advanced_block")=="true")NativeCore.call("filter_bundle","profile" to owner) as String else null
+        WebBlocking.configure(owner,configured,rules,advanced,prefs.optString("filter_exceptions"))
     }
     private var subscriptionUrl by mutableStateOf("")
     private var subscriptionBusy by mutableStateOf(false)
+    private var builtinRows by mutableStateOf<List<JSONObject>>(emptyList())
     private var subscriptionRows by mutableStateOf<List<JSONObject>>(emptyList())
     private var subscriptionCheck=0L
-    private fun subscriptions(){subscriptionRows=NativeCore.list("filter_subscriptions","profile" to profile);panel="subscriptions"}
+    private fun subscriptions(){subscriptionRows=NativeCore.list("filter_subscriptions","profile" to profile);builtinRows=NativeCore.list("builtin_filter_status","profile" to profile);panel="subscriptions"}
     private fun updateSubscriptions(address:String?=null,manual:Boolean=false){
-        if(subscriptionBusy||switching||tabs.any{it.privateMode})return
+        if(subscriptionBusy||switching||appLocked||allLive().any{it.privateMode})return
         val now=System.currentTimeMillis()/1000
-        if(!manual&&(settings.optString("ad_block")!="true"||now-subscriptionCheck<900))return
+        if(!manual&&(!foreground||settings.optString("ad_block")!="true"||now-subscriptionCheck<900))return
         subscriptionCheck=now
         val p=profile
-        val rows=if(address!=null)listOf(address.trim())else NativeCore.list("filter_subscriptions","profile" to p).filter{manual||now-it.optLong("updated")>=86400}.map{it.getString("url")}
+        val custom=if(address!=null)listOf(address.trim())else NativeCore.list("filter_subscriptions","profile" to p).filter{manual||now-it.optLong("updated")>=86400}.map{it.getString("url")}
+        val builtin=if(address==null&&settings.optString("builtin_filters")=="true"&&settings.optString("advanced_block")=="true")NativeCore.list("builtin_filter_status","profile" to p).filter{manual||now-it.optLong("updated")>=86400}.map{it.getString("url")}else emptyList()
+        val rows=(builtin+custom).distinct()
         if(rows.isEmpty())return
         subscriptionBusy=true
         thread{
             var count=0;var error:String?=null
-            for(url in rows){try{val body=FilterSubscriptions.download(url);NativeCore.call("filter_subscription_set","profile" to p,"url" to url,"body" to body);count++}catch(e:Exception){error=e.message}}
+            for(url in rows){try{val body=FilterSubscriptions.download(url);NativeCore.call(if(url in builtin)"builtin_filter_set" else "filter_subscription_set","profile" to p,"url" to url,"body" to body);count++}catch(e:Exception){error=e.message}}
             runOnUiThread{
                 subscriptionBusy=false
-                if(profile!=p&&count>0)configuredBlockers.remove(p)
-                if(profile==p){safe{if(count>0)updateBlocker();if(panel=="subscriptions")subscriptions()};if(manual)notifyUser(error?:("Updated "+count+" filter list(s)"))}
+                if(count>0){configuredBlockers.clear();safe{(parked.keys+profile).forEach{updateBlocker(it)}}}
+                if(profile==p){safe{if(panel=="subscriptions")subscriptions()};if(manual)notifyUser(error?:("Updated "+count+" filter list(s)"))}
             }
         }
     }
@@ -456,7 +461,7 @@ class MainActivity : ComponentActivity() {
     }
     internal fun toast(message:String)=notifyUser(message)
     private fun setting(key:String, value:String){NativeCore.call("set_setting","profile" to profile,"key" to key,"value" to value);settings=NativeCore.call("settings","profile" to profile) as JSONObject
-        tabs.forEach{t->t.settings=settings;t.session?.let{configureView(it,t)}};evict();if(key=="ad_block"||key=="advanced_block")updateBlocker()
+        tabs.forEach{t->t.settings=settings;t.session?.let{configureView(it,t)}};evict();if(key in setOf("ad_block","advanced_block","builtin_filters","filter_exceptions")){updateBlocker();subscriptionCheck=0;if(key!="filter_exceptions")safe{updateSubscriptions()}}
     }
     private fun notifyUser(message: String) { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
     private inline fun safe(block: () -> Unit) { try { block() } catch (e: Exception) { notifyUser(e.message ?: "Operation failed") } }
@@ -495,7 +500,7 @@ class MainActivity : ComponentActivity() {
 
     private fun lockNow(){
         if(!appLockEnabled)return
-        lockGeneration++;appLocked=true;panel="";overview=false
+        stopPicker();lockGeneration++;appLocked=true;panel="";overview=false
         browserPrompt?.deny?.invoke();browserPrompt=null;downloadPrompt=null
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
     }
@@ -504,12 +509,17 @@ class MainActivity : ComponentActivity() {
         val scope=rememberCoroutineScope()
         var password by remember{mutableStateOf("")}
         var working by remember{mutableStateOf(false)}
+        var retry by remember{mutableLongStateOf(0L)}
+        var remaining by remember{mutableIntStateOf(0)}
+        suspend fun readPolicy(){val status=withContext(Dispatchers.IO){NativeCore.call("app_lock_details") as JSONObject};retry=status.optLong("remaining_seconds");remaining=status.optInt("attempts_left")}
+        LaunchedEffect(Unit){while(true){runCatching{readPolicy()};delay(if(retry>0)1000 else 5000)}}
         BackHandler{finish()}
         Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface){
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(28.dp).verticalScroll(rememberScrollState()).mooncellEnter(Unit),verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally){
                 Icon(chromeIcon("privacy"),null,Modifier.size(56.dp),tint=MaterialTheme.colorScheme.primary)
                 Text("Mooncell is locked",style=MaterialTheme.typography.headlineSmall,modifier=Modifier.padding(vertical=16.dp))
-                OutlinedTextField(password,{password=it},singleLine=true,label={Text("PIN or password")},visualTransformation=PasswordVisualTransformation(),enabled=!working,modifier=Modifier.fillMaxWidth())
+                OutlinedTextField(password,{password=it},singleLine=true,label={Text("PIN or password")},visualTransformation=PasswordVisualTransformation(),enabled=!working&&retry==0L,modifier=Modifier.fillMaxWidth())
+                Text(if(retry>0)"Try again in %02d:%02d:%02d".format(retry/3600,(retry/60)%60,retry%60) else "$remaining attempts remaining")
                 if(lockError.isNotBlank())Text(lockError,color=MaterialTheme.colorScheme.error,modifier=Modifier.padding(top=8.dp))
                 Button(onClick={
                     val secret=password;password="";working=true;lockError="";val generation=lockGeneration
@@ -519,39 +529,57 @@ class MainActivity : ComponentActivity() {
                             if(accepted&&generation==lockGeneration){
                                 appLocked=false
                                 if(!workspaceInitialized)initializeWorkspace() else safe{handleIntent(intent)}
+                                safe{updateSubscriptions()}
                                 if(selected?.privateMode!=true)window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
                             }else if(!accepted)lockError="Incorrect PIN or password"
-                        }catch(e:Exception){lockError=e.message?:"Unlock failed"}finally{working=false}
+                        }catch(e:Exception){lockError=e.message?:"Unlock failed"}finally{if(appLocked)runCatching{readPolicy()};working=false}
                     }
-                },enabled=!working&&password.isNotEmpty(),modifier=Modifier.fillMaxWidth().padding(top=12.dp)){Text(if(working)"Unlocking…" else "Unlock")}
+                },enabled=!working&&retry==0L&&password.isNotEmpty(),modifier=Modifier.fillMaxWidth().padding(top=12.dp)){Text(if(working)"Unlocking…" else "Unlock")}
             }
         }
     }
 
     @Composable private fun AppLockSettings(){
+        val initial=remember{NativeCore.call("app_lock_details") as JSONObject}
         var current by remember{mutableStateOf("")}
         var password by remember{mutableStateOf("")}
         var confirmation by remember{mutableStateOf("")}
+        var attempts by remember{mutableStateOf(initial.optInt("max_attempts",5).toString())}
+        var minutes by remember{mutableStateOf(initial.optInt("minutes",10).toString())}
+        var progressive by remember{mutableStateOf(initial.optBoolean("progressive",true))}
         var working by remember{mutableStateOf(false)}
         var message by remember{mutableStateOf("")}
-        fun submit(disable:Boolean){
-            val old=current;val new=password;current="";password="";confirmation="";working=true
+        val valid=(attempts.toIntOrNull()?:0) in 1..20 && (minutes.toIntOrNull()?:0) in 1..1440
+        fun submit(disable:Boolean,policyOnly:Boolean=false){
+            val old=current;val new=password;val max=attempts.toIntOrNull()?:5;val duration=minutes.toIntOrNull()?:10;val escalation=progressive
+            current="";password="";confirmation="";working=true
             thread(name="Mooncell-app-lock"){
-                val outcome=runCatching{if(disable)NativeCore.call("app_lock_disable","current" to old)==true else NativeCore.call("app_lock_set","current" to old,"password" to new)==true}
+                val outcome=runCatching{when {
+                    disable->NativeCore.call("app_lock_disable","current" to old)
+                    policyOnly->NativeCore.call("app_lock_configure","current" to old,"max_attempts" to max,"minutes" to duration,"progressive" to escalation)
+                    else->NativeCore.call("app_lock_set","current" to old,"password" to new,"max_attempts" to max,"minutes" to duration,"progressive" to escalation)
+                }==true}
+                val details=runCatching{NativeCore.call("app_lock_details") as JSONObject}.getOrNull()
                 runOnUiThread{
                     if(!isDestroyed){
-                        outcome.onSuccess{ok->if(ok){appLockEnabled=!disable;message=if(disable)"App lock disabled" else "App lock enabled";if(appLockEnabled&&!foreground)lockNow()}else message="Incorrect current PIN or password"}
+                        outcome.onSuccess{ok->if(ok){appLockEnabled=!disable;message=if(disable)"App lock disabled" else "App lock settings saved";if(appLockEnabled&&!foreground)lockNow()}else message="Incorrect current PIN or password · "+(details?.optInt("attempts_left")?:0)+" attempts left"}
                             .onFailure{message=it.message?:"Unable to change app lock"}
+                        if(appLockEnabled&&(details?.optLong("remaining_seconds")?:0L)>0)lockNow()
                     }
                     working=false
                 }
             }
         }
-        Text("Protects access to Mooncell on this device. Your PIN or password is not included in portable backups.",style=MaterialTheme.typography.bodyMedium)
+        Text("Device-local protection. Credentials and lockouts are never exported.",style=MaterialTheme.typography.bodyMedium)
         if(appLockEnabled)OutlinedTextField(current,{current=it},label={Text("Current PIN or password")},visualTransformation=PasswordVisualTransformation(),singleLine=true,enabled=!working,modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(attempts,{attempts=it.filter(Char::isDigit).take(2)},label={Text("Incorrect attempts (1–20)")},singleLine=true,enabled=!working,modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(minutes,{minutes=it.filter(Char::isDigit).take(4)},label={Text("Lockout minutes (1–1440)")},singleLine=true,enabled=!working,modifier=Modifier.fillMaxWidth())
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf(5,10,30,60).forEach{n->FilterChip(selected=minutes==n.toString(),onClick={minutes=n.toString()},label={Text("$n min")},enabled=!working)}}
+        ChromeToggle("Progressive lockout","Double each consecutive lockout, up to 24 hours",progressive){if(!working)progressive=it}
+        if(appLockEnabled)FilledTonalButton(onClick={submit(false,true)},enabled=!working&&valid&&current.isNotEmpty()){Text("Save lockout settings")}
         OutlinedTextField(password,{password=it},label={Text("New PIN or password (6+ characters)")},visualTransformation=PasswordVisualTransformation(),singleLine=true,enabled=!working,modifier=Modifier.fillMaxWidth())
         OutlinedTextField(confirmation,{confirmation=it},label={Text("Confirm new PIN or password")},visualTransformation=PasswordVisualTransformation(),singleLine=true,enabled=!working,modifier=Modifier.fillMaxWidth())
-        Button(onClick={submit(false)},enabled=!working&&password.length>=6&&password==confirmation&&(!appLockEnabled||current.isNotEmpty())){Text(if(appLockEnabled)"Change app lock" else "Enable app lock")}
+        Button(onClick={submit(false)},enabled=!working&&valid&&password.length>=6&&password==confirmation&&(!appLockEnabled||current.isNotEmpty())){Text(if(appLockEnabled)"Change app lock" else "Enable app lock")}
         if(appLockEnabled){TextButton(onClick={submit(true)},enabled=!working&&current.isNotEmpty()){Text("Disable app lock")};TextButton(onClick={lockNow()},enabled=!working){Text("Lock now")}}
         if(message.isNotBlank())Text(message)
     }
@@ -659,14 +687,18 @@ class MainActivity : ComponentActivity() {
                 return false
             }
             override fun shouldInterceptRequest(view:WebView,request:WebResourceRequest):WebResourceResponse?{
-                if(!request.isForMainFrame&&WebBlocking.blocked(p,tab.sourceUrl,request))return WebResourceResponse("text/plain","UTF-8",java.io.ByteArrayInputStream(ByteArray(0)))
+                if(WebBlocking.blocked(p,tab.sourceUrl,request)){
+                    tab.blockedRequests.incrementAndGet()
+                    val body=if(request.isForMainFrame)"Blocked by Mooncell content protection. You can pause blocking for this site in the browser menu." else ""
+                    return WebResourceResponse("text/plain","UTF-8",403,"Blocked by Mooncell",emptyMap(),java.io.ByteArrayInputStream(body.toByteArray()))
+                }
                 return null
             }
-            override fun onPageStarted(view:WebView,url:String?,favicon:Bitmap?){if(owns()){tab.loading=true;tab.hasPaint=false;location(url);tab.security=""}}
+            override fun onPageStarted(view:WebView,url:String?,favicon:Bitmap?){if(owns()){tab.blockedRequests.set(0);tab.loading=true;tab.hasPaint=false;location(url);tab.security=""}}
             override fun doUpdateVisitedHistory(view:WebView,url:String?,isReload:Boolean){location(url)}
             override fun onPageCommitVisible(view:WebView,url:String?){if(owns()){location(url);tab.hasPaint=true}}
             override fun onPageFinished(view:WebView,url:String?){if(owns()&&url==view.url){
-                location(url);tab.loading=false;tab.hasPaint=true;tab.back=w.canGoBack()
+                location(url);tab.loading=false;tab.hasPaint=true;tab.back=w.canGoBack();WebBlocking.cosmetic(p,w,url.orEmpty()){owns()&&w.url==url}
                 if(tab.pendingUrl==null&&tab.url!="about:blank"){tab.title=w.title.orEmpty();save(tab,p)}
                 if(selected===tab)w.postDelayed({if(selected===tab&&owns())capturePreview()},250)
             }}
@@ -827,7 +859,7 @@ class MainActivity : ComponentActivity() {
             parked.remove(id)?.forEach{dispose(it)};clearEngineProfile(engineName(id))
             File(filesDir,"gecko-profiles/profile-$id").deleteRecursively()
             ProfilePreview.removeProfile(this,id);AutoplayChoices.clear(this,id);LoginVault(this,id).clear()
-            configuredBlockers.remove(id)
+            configuredBlockers.remove(id);WebBlocking.remove(id)
             NativeCore.call("delete_profile","profile" to id);refreshProfiles();refreshGlobalTabs();if(overview)refreshOverview()
         }}
     }
@@ -1222,6 +1254,32 @@ class MainActivity : ComponentActivity() {
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
+    private var pickerTab by mutableStateOf<Tab?>(null)
+    private var pickerUrl=""
+    private fun stopPicker(){
+        runCatching{pickerTab?.session?.evaluateJavascript("window.__mooncellPicker?.stop()",null)}
+        pickerTab=null;pickerUrl=""
+    }
+    private fun pickElement(){
+        val tab=selected?:return;val view=tab.session?:return
+        if(tab.privateMode||!tab.url.startsWith("http")||appLocked)return
+        if(pickerTab!==tab||pickerUrl!=tab.url){
+            stopPicker();pickerTab=tab;pickerUrl=tab.url
+            view.evaluateJavascript(assets.open("blocker/element-picker.js").bufferedReader().use{it.readText()},null)
+            notifyUser("Tap an element, then open the menu and choose Save picked element.");panel="";return
+        }
+        val url=pickerUrl;val owner=tab.owner
+        view.evaluateJavascript("({selector:window.__mooncellPicker?.selector||'',host:location.hostname})"){raw->
+            if(appLocked||selected!==tab||tab.url!=url||profile!=owner||pickerTab!==tab)return@evaluateJavascript
+            safe{
+                val result=JSONObject(raw);val host=Uri.parse(url).host?.lowercase()?.trimEnd('.').orEmpty()
+                val selector=result.optString("selector")
+                if(selector.isBlank()||result.optString("host").lowercase().trimEnd('.')!=host){notifyUser("Select an element first");return@safe}
+                NativeCore.call("filter_add_cosmetic","profile" to owner,"domain" to host,"selector" to selector)
+                stopPicker();updateBlocker();panel="";view.reload();notifyUser("Element blocking rule saved")
+            }
+        }
+    }
     @Composable private fun BrowserMenu(){
         val privateMode=selected?.privateMode==true
         ModalBottomSheet(onDismissRequest={panel=""},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true),containerColor=MaterialTheme.colorScheme.surface,shape=RoundedCornerShape(topStart=32.dp,topEnd=32.dp)){
@@ -1245,6 +1303,18 @@ class MainActivity : ComponentActivity() {
                         ChromeRow("New tab",icon="add"){safe{requestNewTab()}}
                         ChromeRow("New private tab",icon="privacy"){safe{newTab(true)}}
                         ChromeRow("Pin or group tab",icon="edit"){entry=selected?.group.orEmpty();panel="tabmeta"}
+                        if(!privateMode&&settings.optString("ad_block")=="true"&&selected?.url?.startsWith("http")==true){
+                            val host=Uri.parse(selected!!.url).host?.lowercase()?.trimEnd('.').orEmpty()
+                            if(settings.optString("javascript")=="true"&&host.contains('.')&&!WebBlocking.exempt(profile,selected!!.url)){
+                                ChromeRow(if(pickerTab===selected&&pickerUrl==selected?.url)"Save picked element" else "Block an element",icon="privacy"){safe{pickElement()}}
+                                if(pickerTab===selected)ChromeRow("Cancel element picker",icon="close"){safe{stopPicker();panel=""}}
+                            }
+                            if(host.contains('.'))ChromeRow(if(WebBlocking.exempt(profile,selected!!.url))"Enable blocking on this site" else "Pause blocking on this site","$host · "+selected!!.blockedRequests.get()+" blocked","privacy"){safe{
+                                val old=settings.optString("filter_exceptions").lines().filter{it.isNotBlank()}.toMutableSet()
+                                if(WebBlocking.exempt(profile,selected!!.url))old.removeAll{host==it||host.endsWith("."+it)}else old.add(host)
+                                setting("filter_exceptions",old.joinToString("\n"));panel="";refreshSelectedPage()
+                            }}
+                        }
                         ChromeRow("Settings",icon="settings"){openSettings()}
                         if(appLockEnabled)ChromeRow("Lock now",icon="privacy"){lockNow()}
                     }
@@ -1388,7 +1458,7 @@ class MainActivity : ComponentActivity() {
                         }
                         ChromeSection("Built-in alternatives"){
                             ChromeToggle("Content blocking","Block common advertising and tracking requests",settings.optString("ad_block")=="true"){safe{setting("ad_block",it.toString())}}
-                            ChromeToggle("Advanced Rust blocker","Additional filter rules · higher overhead",settings.optString("advanced_block")=="true"){safe{setting("advanced_block",it.toString())}}
+                            ChromeToggle("Advanced Rust blocker","Required for uBlock and EasyList subscriptions",settings.optString("advanced_block")=="true"){safe{setting("advanced_block",it.toString())}}
                             ChromeRow("Custom blocking rules","Edit rules for this profile","privacy"){safe{entry=NativeCore.call("filter_source","profile" to profile) as String;panel="filters"}}
                             ChromeRow("Filter subscriptions","Manage supported filter lists","sync"){safe{subscriptions()}}
                         }
@@ -1397,13 +1467,14 @@ class MainActivity : ComponentActivity() {
                     "settingsPrivacy" -> {
                         ChromeSection("App access"){ChromeRow("App lock",if(appLockEnabled)"Enabled" else "Disabled","privacy"){panel="appLock"}}
                         ChromeSection("Protection"){
-                            listOf("tracking" to "Block third-party cookies","ad_block" to "Content blocking","advanced_block" to "Advanced Rust blocker","javascript" to "JavaScript","https_only" to "HTTPS-only navigation").forEach{(key,label)->
+                            listOf("tracking" to "Block third-party cookies","ad_block" to "Content blocking","advanced_block" to "Advanced Rust blocker","builtin_filters" to "uBlock & EasyList protection","javascript" to "JavaScript","https_only" to "HTTPS-only navigation").forEach{(key,label)->
                                 ChromeToggle(label,if(key=="advanced_block")"More extensive blocking · higher overhead" else if(key=="passwords")"Stored locally on this device" else "",settings.optString(key)=="true"){safe{setting(key,it.toString())}}
                             }
                         }
                         ChromeSection("Manage"){
                             ChromeRow("Custom blocking rules",icon="privacy"){safe{entry=NativeCore.call("filter_source","profile" to profile) as String;panel="filters"}}
                             ChromeRow("Filter subscriptions",icon="sync"){safe{subscriptions()}}
+                            settings.optString("filter_exceptions").lines().filter{it.isNotBlank()}.forEach{host->ChromeRow("Resume protection: "+host,icon="privacy"){safe{setting("filter_exceptions",settings.optString("filter_exceptions").lines().filter{it!=host&&it.isNotBlank()}.joinToString("\n"))}}}
                             ChromeRow("Legacy saved logins","Read-only account list from older versions","profile"){safe{records=loginVault.labels();panel="logins"}}
                         }
                     }
@@ -1440,7 +1511,7 @@ class MainActivity : ComponentActivity() {
                     "settingsAbout" -> {
                         ChromeSection("App"){
                             ChromeRow("Default browser","Android system settings","settings"){safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))}}
-                            ChromeRow("Version","0.8.21","info",enabled=false){}
+                            ChromeRow("Version","0.8.22","info",enabled=false){}
                         }
                     }
                     "shortcuts" -> {
@@ -1529,7 +1600,10 @@ class MainActivity : ComponentActivity() {
                         FilledTonalButton(enabled=!backupBusy&&backupPassword.length>=8,onClick={importPicker.launch(arrayOf("*/*"))}){Text("Import / merge")}
                     }
                     "subscriptions" -> {
-                        Text("Up to three HTTPS lists, each 2 MiB. Refreshes daily while the browser is active and blocking is enabled. Only the list URL is fetched; browsing data stays local.")
+                        Text("Built-in protection lists refresh daily when enabled. No website URLs are sent.")
+                        ChromeToggle("uBlock & EasyList protection","Uses the advanced Rust filter engine",settings.optString("builtin_filters")=="true"){safe{setting("builtin_filters",it.toString())}}
+                        builtinRows.forEach{row->Text(row.getString("name"),style=MaterialTheme.typography.titleSmall);Text(if(row.optLong("updated")==0L)"Not downloaded yet" else (row.optLong("bytes")/1024).toString()+" KB cached")}
+                        Text("Custom subscriptions · up to three HTTPS lists, each 2 MiB.")
                         OutlinedTextField(subscriptionUrl,{subscriptionUrl=it},label={Text("HTTPS list URL")},singleLine=true)
                         Button(enabled=!subscriptionBusy&&subscriptionUrl.startsWith("https://"),onClick={safe{updateSubscriptions(subscriptionUrl,true)}}){Text("Add / refresh list")}
                         FilledTonalButton(enabled=!subscriptionBusy,onClick={safe{updateSubscriptions(null,true)}}){Text("Refresh all")}

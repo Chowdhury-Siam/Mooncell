@@ -9,8 +9,8 @@ android {
         applicationId = "com.mooncell"
         minSdk = 26
         targetSdk = 36
-        versionCode = 35
-        versionName = "0.8.26"
+        versionCode = 37
+        versionName = "0.8.28"
         ndk { abiFilters += (providers.gradleProperty("browserAbi").orNull ?: "arm64-v8a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -42,8 +42,10 @@ def main():
         assert db.execute("PRAGMA user_version").fetchone()==(1,)
         # Match the Rust v3 completion marker after the idempotent migration.
         version = int(re.search(r'db.pragma_update\(None,"user_version",(\d+)\)\?;',source).group(1))
+        security_migration=re.search(r'db.execute_batch\("(BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS app_lock_policy[^"]+)"\)\?;',source).group(1)
+        db.executescript(security_migration)
         db.execute(f"PRAGMA user_version={version}")
-        assert db.execute("PRAGMA user_version").fetchone()==(5,)
+        assert db.execute("PRAGMA user_version").fetchone()==(6,)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('sync_state','sync_pending')").fetchall()
         assert db.execute("SELECT url FROM tabs WHERE id=?",(t,)).fetchone()==("https://example.org/",)
         assert db.execute("SELECT name FROM profiles WHERE id=2").fetchone()==("Work",)
@@ -73,7 +75,9 @@ def main():
             db.execute("INSERT INTO preferences(profile,key,value) VALUES(1,'theme','dark')")
             download_id=db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(1,'saved.txt','/saved.txt','Complete')").lastrowid
             db.execute("INSERT INTO download_details(id,source,final_url,mime,connections,limit_kib) VALUES(?,?,?,?,?,?)",(download_id,"https://example.org/file","https://cdn.example.org/file","application/zip",2,256))
-            db.execute("INSERT INTO app_lock(singleton,salt,digest) VALUES(1,?,?)",(b'test-salt',b'test-digest'))
+            db.execute("INSERT INTO app_lock(singleton,salt,digest,failures,retry_after) VALUES(1,?,?,3,2000000000)",(b'test-salt',b'test-digest'))
+            db.execute("INSERT INTO app_lock_policy(singleton,max_attempts,minutes,progressive) VALUES(1,3,30,1)")
+            db.execute("INSERT INTO builtin_filter_cache(url,body,updated) VALUES(?,?,?)",("https://easylist.to/easylist/easylist.txt","! Title: test",123))
         db.close()
         process=multiprocessing.Process(target=abrupt,args=(path,))
         process.start();process.join(10)
@@ -93,7 +97,9 @@ def main():
         assert db.execute("SELECT status FROM downloads WHERE name='queued.bin'").fetchone()==("Interrupted",)
         assert db.execute("SELECT status FROM downloads WHERE name='work.bin'").fetchone()==("Queued",)
         assert db.execute("SELECT status FROM downloads WHERE name='saved.txt'").fetchone()==("Complete",)
-        assert db.execute("SELECT salt,digest FROM app_lock").fetchone()==(b'test-salt',b'test-digest')
+        assert db.execute("SELECT salt,digest,failures,retry_after FROM app_lock").fetchone()==(b'test-salt',b'test-digest',3,2000000000)
+        assert db.execute("SELECT max_attempts,minutes,progressive FROM app_lock_policy").fetchone()==(3,30,1)
+        assert db.execute("SELECT body FROM builtin_filter_cache").fetchone()==("! Title: test",)
         rows=db.execute(global_query).fetchall()
         assert len(rows)==2 and rows[0][2]=="Personal" and rows[1][2]=="Work"
         assert rows[1][3]=="https://example.com/new" and rows[1][-1]==1

@@ -163,3 +163,23 @@ for(int attempt=0;attempt<10&&!decision.HasValue;attempt++)
     decision=await BlockingWorker.CheckAsync(778,"fixture","https://blocked.example/a","https://site.example/","script","GET");
 Check(decision==false,"filter worker maintains separate profile identity");
 BlockingWorker.Clear(777);BlockingWorker.Clear(778);
+
+
+// Tab width follows the available viewport, never the full window width.
+Check(TabStripSizing.Width(380,5,162,5)==72,"five tabs fit narrow desktop strip");
+Check(TabStripSizing.Width(500,2,162,5)==162,"two tabs retain preferred size");
+Check(TabStripSizing.Width(500,4,162,5)==121,"four tabs fit without scrolling");
+Check(TabStripSizing.Width(500,5,162,5)==96,"five tabs shrink further");
+Check(TabStripSizing.Width(500,30,162,5)==64,"overflow retains minimum clickable width");
+Check(TabStripSizing.Width(500,3,118,5)==118,"compact preference preserved");
+Check(TabStripSizing.RevealOffset(0,300,600,450,82)==232,"reveal offscreen selected tab");
+Check(TabStripSizing.RevealOffset(160,300,600,0,82)==0,"reveal tab to the left");
+Check(TabStripSizing.RevealOffset(0,300,600,90,82)==0,"visible tab stays in place");
+
+Check(DesktopLayout.BodyWidth(640,720)==544,"narrow dialog uses available width");
+Check(DesktopLayout.BodyWidth(1440,720)==720,"wide dialog remains bounded");
+Check(DesktopLayout.BodyHeight(500,680)==324,"reserve space for title and footer");
+Check(DesktopLayout.Columns(544,2,220,6)==2,"two-column menu in screenshot-size window");
+Check(DesktopLayout.Columns(320,2,220,6)==1,"single-column menu in narrow window");
+Check(DesktopLayout.Columns(320,4,160,10)==1,"prevent clipped tab cards");
+Check(DesktopLayout.Columns(720,4,160,10)==4,"four preview columns when possible");

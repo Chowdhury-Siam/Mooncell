@@ -1,5 +1,5 @@
 #define AppName "Mooncell"
-#define AppVersion "0.8.26"
+#define AppVersion "0.8.28"
 #ifndef PublishDir
   #define PublishDir "..\..\artifacts\windows"
 #endif
@@ -11,7 +11,9 @@ AppPublisher=Mooncell
 AppPublisherURL=https://github.com/Chowdhury-Siam/Mooncell
 AppSupportURL=https://github.com/Chowdhury-Siam/Mooncell/issues
 AppUpdatesURL=https://github.com/Chowdhury-Siam/Mooncell/releases
-DefaultDirName={localappdata}\Programs\NativeBrowser
+DefaultDirName={localappdata}\Programs\Mooncell
+; Existing installs keep their chosen directory to avoid duplicate executables.
+UsePreviousAppDir=yes
 DefaultGroupName={#AppName}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible

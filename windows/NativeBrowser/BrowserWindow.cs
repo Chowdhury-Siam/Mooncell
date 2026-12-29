@@ -1341,7 +1341,7 @@ internal sealed partial class BrowserWindow : Window
             }qWrap.Children.Add(line);
         }
         panel.Children.Add(qWrap);
-        var rows=new List<UIElement>();
+        var rows=new List<Button>();
         foreach(var action in UiOrder("menu_actions","new_tab,private_tab,bookmark,tab_meta,extensions,settings,lock,backup,remote,subscriptions,site_block")){
             Button? row=action switch{
                 "new_tab"=>DialogRow("add","New tab","",Choose("New tab")),

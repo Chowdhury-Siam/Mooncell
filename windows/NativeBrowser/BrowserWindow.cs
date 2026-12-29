@@ -19,7 +19,7 @@ internal sealed class BrowserWindow : Window
         public WebView2? View;
         public bool Private=privateMode,Pinned=pinned;
         public string Group=group;
-        public long LastActive=0;
+        public long LastActive=0,BlockedRequests=0;
         public string? PendingUrl;
     }
     private readonly Grid root=new();
@@ -62,21 +62,25 @@ internal sealed class BrowserWindow : Window
     private bool subscriptionBusy;
     private long subscriptionCheck;
     private async Task UpdateSubscriptions(string? address=null,bool manual=false){
-        if(subscriptionBusy||closed||tabs.Any(t=>t.Private)||(!manual&&(busy||prompting||!blockAds)))return;
+        if(subscriptionBusy||closed||appLocked||tabs.Any(t=>t.Private)||parkedProfiles.Values.SelectMany(x=>x).Any(t=>t.Private)||(!manual&&(busy||prompting||!blockAds)))return;
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();if(!manual&&now-subscriptionCheck<900)return;subscriptionCheck=now;
         var p=profile;
-        var urls=address!=null?new[]{address.Trim()}:Core.Call("filter_subscriptions",("profile",p)).EnumerateArray().Where(r=>manual||now-r.GetProperty("updated").GetInt64()>=86400).Select(r=>r.GetProperty("url").GetString()!).ToArray();
+        var custom=address!=null?new[]{address.Trim()}:Core.Call("filter_subscriptions",("profile",p)).EnumerateArray().Where(r=>manual||now-r.GetProperty("updated").GetInt64()>=86400).Select(r=>r.GetProperty("url").GetString()!).ToArray();
+        var builtin=address==null&&Setting("builtin_filters")=="true"&&Setting("advanced_block")=="true"?Core.Call("builtin_filter_status",("profile",p)).EnumerateArray().Where(r=>manual||now-r.GetProperty("updated").GetInt64()>=86400).Select(r=>r.GetProperty("url").GetString()!).ToArray():Array.Empty<string>();
+        var urls=builtin.Concat(custom).Distinct().ToArray();
         if(urls.Length==0)return;
         subscriptionBusy=true;int updated=0;string? failure=null;
         try{
-            foreach(var url in urls)try{var body=await FilterSubscriptions.Download(url);Core.Call("filter_subscription_set",("profile",p),("url",url),("body",body));updated++;}catch(Exception e){failure=e.Message;}
-            if(!closed&&profile==p&&updated>0)ReadFilters();
+            foreach(var url in urls)try{var body=await FilterSubscriptions.Download(url);Core.Call(builtin.Contains(url)?"builtin_filter_set":"filter_subscription_set",("profile",p),("url",url),("body",body));updated++;}catch(Exception e){failure=e.Message;}
+            if(!closed&&updated>0){foreach(var owner in policies.Keys.ToArray())if(owner!=profile)ReadFiltersFor(owner);ReadFilters();}
             if(manual)status.Text=failure??"Updated "+updated+" filter list(s)";
         }finally{subscriptionBusy=false;}
     }
     private async Task SubscriptionSettings(){
         if(tabs.Any(t=>t.Private))throw new InvalidOperationException("Close private tabs before updating subscriptions.");
-        var panel=Panel();panel.Children.Add(new TextBlock{Text="Up to three HTTPS filter lists, each 2 MiB. Refreshes daily while blocking is enabled. Browsing data is not sent.",TextWrapping=TextWrapping.Wrap,MaxWidth=350});
+        var panel=Panel();panel.Children.Add(new TextBlock{Text="Built-in uBlock & EasyList protection. Lists refresh daily; browsing data stays local.",TextWrapping=TextWrapping.Wrap,MaxWidth=350});
+        foreach(var row in Core.Call("builtin_filter_status",("profile",profile)).EnumerateArray())panel.Children.Add(new TextBlock{Text=row.GetProperty("name").GetString()+" · "+(row.GetProperty("updated").GetInt64()==0?"Not downloaded":row.GetProperty("bytes").GetInt64()/1024+" KB cached"),TextWrapping=TextWrapping.Wrap});
+        panel.Children.Add(new TextBlock{Text="Custom subscriptions (up to three HTTPS lists, each 2 MiB)",TextWrapping=TextWrapping.Wrap});
         var dialog=Dialog("Filter subscriptions",Scroll(panel));
         string? remove=null;bool refresh=false;
         foreach(var row in Core.Call("filter_subscriptions",("profile",profile)).EnumerateArray()){
@@ -99,39 +103,41 @@ internal sealed class BrowserWindow : Window
     private JsonElement settings;
     private ContentFilters? filters;
     private bool blockAds,advancedReady;
-    private sealed record ProfilePolicy(ContentFilters Filters,bool BlockAds,bool Advanced,bool HttpsOnly);
+    private sealed record ProfilePolicy(ContentFilters Filters,bool BlockAds,bool Advanced,bool HttpsOnly,string Source,HashSet<string> Exceptions);
     private readonly Dictionary<long,ProfilePolicy> policies=new();
-    private void ReadFilters(){
-        filters=new ContentFilters(Core.Call("filter_get",("profile",profile)));
-        ConfigureAdvanced();
-        policies[profile]=new ProfilePolicy(filters,blockAds,advancedReady,Setting("https_only")=="true");
+    private void ReadFilters(){ReadFiltersFor(profile);filters=policies[profile].Filters;advancedReady=policies[profile].Advanced;}
+    private void ReadFiltersFor(long owner){
+        var prefs=owner==profile?settings:Core.Call("settings",("profile",owner));
+        bool Get(string key)=>prefs.TryGetProperty(key,out var v)&&v.GetString()=="true";
+        var enabled=Get("ad_block");var advanced=enabled&&Get("advanced_block");
+        var local=new ContentFilters(Core.Call("filter_get",("profile",owner)));
+        var source=advanced?Core.Call("filter_bundle",("profile",owner)).GetString()??"":"";
+        var exceptions=(prefs.GetProperty("filter_exceptions").GetString()??"").Split('\n',StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        policies[owner]=new(local,enabled,advanced,Get("https_only"),source,exceptions);
+        if(advanced)BlockingWorker.Configure(owner,source);else BlockingWorker.Clear(owner);
     }
-    private void ConfigureAdvanced(){
-        advancedReady=false;
-        try{
-            if(blockAds&&Setting("advanced_block")=="true"){
-                var source=Core.Call("filter_bundle",("profile",profile)).GetString()??"";
-                Core.Call("engine_configure",("profile",profile),("rules",source));
-                advancedReady=true;
-            }else Core.Call("engine_clear",("profile",profile));
-        }catch(Exception e){status.Text="Advanced blocker unavailable: "+e.Message;}
+    private static bool Exempt(ProfilePolicy policy,string address){
+        if(!Uri.TryCreate(address,UriKind.Absolute,out var uri)||uri.Scheme is not ("http" or "https"))return false;
+        var host=uri.IdnHost.TrimEnd('.');
+        return policy.Exceptions.Any(h=>host.Equals(h,StringComparison.OrdinalIgnoreCase)||host.EndsWith("."+h,StringComparison.OrdinalIgnoreCase));
     }
     private bool BlockRequest(long owner,ProfilePolicy policy,CoreWebView2WebResourceRequestedEventArgs args,Tab t,Uri uri){
+        if(uri.Scheme is not ("http" or "https"))return false;
+        var document=args.ResourceContext==CoreWebView2WebResourceContext.Document;
+        var destination=args.Request.Headers.Contains("Sec-Fetch-Dest")?args.Request.Headers.GetHeader("Sec-Fetch-Dest"):"";
+        var kind=args.ResourceContext.ToString().ToLowerInvariant();
+        if(document&&(destination=="iframe"||destination=="frame")){kind="subdocument";document=false;}
+        var source=document?uri.AbsoluteUri:t.Url;
+        if(Exempt(policy,source))return false;
+        if(kind=="fetch")kind="xmlhttprequest";
         if(policy.Advanced){
-            try{
-                var source=args.Request.Headers.Contains("Referer")?args.Request.Headers.GetHeader("Referer"):t.Url;
-                if(!string.IsNullOrWhiteSpace(source)){
-                    var kind=args.ResourceContext.ToString().ToLowerInvariant();
-                    if(kind=="fetch")kind="xmlhttprequest";
-                    var result=Core.Call("engine_check",("profile",owner),("url",uri.AbsoluteUri),("source",source),("type",kind),("method",args.Request.Method));
-                    if(result.ValueKind is JsonValueKind.True or JsonValueKind.False)return result.GetBoolean();
-                }
-            }catch{}
+            var result=BlockingWorker.Check(owner,policy.Source,uri.AbsoluteUri,source,kind,args.Request.Method);
+            if(result.HasValue)return result.Value;
         }
         return policy.Filters.Blocks(uri,args.ResourceContext.ToString());
     }
     private async Task ApplyCosmetics(long owner,Uri uri,Func<string,Task<string>> execute){
-        if(!policies.TryGetValue(owner,out var policy)||!policy.BlockAds||uri.Scheme is not ("http" or "https"))return;
+        if(!policies.TryGetValue(owner,out var policy)||!policy.BlockAds||Exempt(policy,uri.AbsoluteUri)||uri.Scheme is not ("http" or "https"))return;
         var localFilters=policy.Filters;
         try{
             string[]? selected=null;
@@ -142,7 +148,7 @@ internal sealed class BrowserWindow : Window
                 if(closed||!policies.TryGetValue(owner,out var latest)||latest!=policy)return;
                 var d=data.RootElement;
                 if(d.ValueKind==JsonValueKind.Object&&string.Equals(d.GetProperty("host").GetString()?.TrimEnd('.'),uri.IdnHost.TrimEnd('.'),StringComparison.OrdinalIgnoreCase)){
-                    var result=Core.Call("engine_cosmetic",("profile",owner),("url",uri.AbsoluteUri),("classes",d.GetProperty("classes")),("ids",d.GetProperty("ids")));
+                    var result=await BlockingWorker.Cosmetics(owner,policy.Source,uri.AbsoluteUri,d.GetProperty("classes").Clone(),d.GetProperty("ids").Clone());
                     if(result.ValueKind==JsonValueKind.Array)selected=result.EnumerateArray().Select(v=>v.GetString()!).ToArray();
                 }
             }
@@ -514,6 +520,7 @@ internal sealed class BrowserWindow : Window
     private bool startupComplete;
     private void ShowAppLock(string error=""){
         appLocked=true;
+        _=StopPicker();
         root.Visibility=Visibility.Collapsed;
         if(unlockOverlay!=null)appSurface.Children.Remove(unlockOverlay);
         var panel=new StackPanel{Spacing=12,Width=340,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
@@ -522,47 +529,90 @@ internal sealed class BrowserWindow : Window
         var password=new PasswordBox{Header="PIN or password",CornerRadius=new CornerRadius(16)};
         var message=new TextBlock{Text=error,TextWrapping=TextWrapping.Wrap};
         var unlock=new Button{Content="Unlock",HorizontalAlignment=HorizontalAlignment.Stretch,CornerRadius=new CornerRadius(18)};
-        panel.Children.Add(password);panel.Children.Add(message);panel.Children.Add(unlock);
+        var countdown=new TextBlock{TextWrapping=TextWrapping.Wrap};
+        var lockTimer=new Microsoft.UI.Xaml.DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
+        bool checking=false;
+        void RefreshLock(){
+            try{var info=Core.Call("app_lock_details");long retry=info.GetProperty("remaining_seconds").GetInt64();
+                countdown.Text=retry>0?"Try again in "+TimeSpan.FromSeconds(retry).ToString(@"hh\:mm\:ss"):info.GetProperty("attempts_left").GetInt64()+" attempts remaining";
+                unlock.IsEnabled=password.IsEnabled=!checking&&retry==0;
+            }catch{unlock.IsEnabled=password.IsEnabled=false;}
+        }
+        lockTimer.Tick+=(_,_)=>{if(closed||!appLocked||unlockOverlay?.Child!=panel){lockTimer.Stop();return;}if(!checking)RefreshLock();};
+        RefreshLock();lockTimer.Start();
+        panel.Children.Add(password);panel.Children.Add(countdown);panel.Children.Add(message);panel.Children.Add(unlock);
         unlockOverlay=new Border{Background=palette.Surface,Child=panel};
         appSurface.Children.Add(unlockOverlay);Enter(panel);
         async Task Attempt(){
             if(!unlock.IsEnabled||string.IsNullOrEmpty(password.Password))return;
-            unlock.IsEnabled=false;var secret=password.Password;password.Password="";
+            checking=true;unlock.IsEnabled=false;password.IsEnabled=false;var secret=password.Password;password.Password="";
             try{
                 bool ok=await Task.Run(()=>Core.Call("app_lock_verify",("password",secret)).GetBoolean());
                 if(closed)return;
                 if(!ok){message.Text="Incorrect PIN or password";return;}
-                appLocked=false;
+                lockTimer.Stop();appLocked=false;
                 if(unlockOverlay!=null){appSurface.Children.Remove(unlockOverlay);unlockOverlay=null;}
                 root.Visibility=Visibility.Visible;
                 if(!startupComplete)await Run(Start);
             }catch(Exception e){message.Text=e.Message;}
-            finally{unlock.IsEnabled=true;}
+            finally{checking=false;if(appLocked)RefreshLock();}
         }
         unlock.Click+=async(_,_)=>await Attempt();
         password.KeyDown+=async(_,e)=>{if(e.Key==VirtualKey.Enter){e.Handled=true;await Attempt();}};
         password.Loaded+=(_,_)=>password.Focus(FocusState.Programmatic);
     }
+    private Tab? pickerTab;
+    private string pickerUrl="";
+    private async Task StopPicker(){
+        var engine=pickerTab?.View?.CoreWebView2;pickerTab=null;pickerUrl="";
+        if(engine!=null)try{await engine.ExecuteScriptAsync("window.__mooncellPicker?.stop()");}catch{}
+    }
+    private async Task PickElement(){
+        var tab=active;var engine=tab?.View?.CoreWebView2;
+        if(tab==null||engine==null||tab.Private||appLocked||!Uri.TryCreate(tab.Url,UriKind.Absolute,out var uri)||uri.Scheme is not ("http" or "https"))return;
+        if(pickerTab!=tab||pickerUrl!=tab.Url){
+            await StopPicker();pickerTab=tab;pickerUrl=tab.Url;
+            await engine.ExecuteScriptAsync(File.ReadAllText(Path.Combine(AppContext.BaseDirectory,"element-picker.js")));
+            status.Text="Click an element, then choose Save picked element from the menu.";return;
+        }
+        var owner=profile;var url=pickerUrl;
+        using var result=JsonDocument.Parse(await engine.ExecuteScriptAsync("({selector:window.__mooncellPicker?.selector||'',host:location.hostname})"));
+        if(appLocked||active!=tab||profile!=owner||tab.Url!=url||pickerTab!=tab)return;
+        var selector=result.RootElement.GetProperty("selector").GetString()??"";
+        var host=uri.IdnHost.TrimEnd('.').ToLowerInvariant();
+        if(selector.Length==0||!string.Equals(result.RootElement.GetProperty("host").GetString()?.TrimEnd('.'),host,StringComparison.OrdinalIgnoreCase)){status.Text="Select an element first.";return;}
+        Core.Call("filter_add_cosmetic",("profile",owner),("domain",host),("selector",selector));
+        await StopPicker();ReadFilters();tab.View?.Reload();status.Text="Element blocking rule saved";
+    }
     private async Task AppLockSettings(){
+        var info=Core.Call("app_lock_details");
         var panel=Panel();
-        panel.Children.Add(new TextBlock{Text="Device-local access control. The PIN or password is not part of portable backups.",TextWrapping=TextWrapping.Wrap});
+        panel.Children.Add(new TextBlock{Text="Device-local access control. Credentials and lockouts are not in portable backups.",TextWrapping=TextWrapping.Wrap});
         var current=new PasswordBox{Header="Current PIN or password"};
-        var password=new PasswordBox{Header="New PIN or password (6+ characters)"};
+        var password=new PasswordBox{Header="New PIN or password (6+ characters; blank to keep)"};
         var confirm=new PasswordBox{Header="Confirm new PIN or password"};
+        var attempts=new NumberBox{Header="Maximum incorrect attempts",Minimum=1,Maximum=20,Value=info.GetProperty("max_attempts").GetInt32(),SpinButtonPlacementMode=NumberBoxSpinButtonPlacementMode.Compact};
+        var minutes=new NumberBox{Header="Lockout duration (minutes)",Minimum=1,Maximum=1440,Value=info.GetProperty("minutes").GetInt32(),SpinButtonPlacementMode=NumberBoxSpinButtonPlacementMode.Compact};
+        var progressive=new ToggleSwitch{Header="Progressive lockout (doubles, up to 24 hours)",IsOn=info.GetProperty("progressive").GetBoolean()};
         if(appLockEnabled)panel.Children.Add(current);
-        panel.Children.Add(password);panel.Children.Add(confirm);
-        var d=Dialog("App lock",panel);d.PrimaryButtonText=appLockEnabled?"Change":"Enable";
+        panel.Children.Add(attempts);panel.Children.Add(minutes);panel.Children.Add(progressive);panel.Children.Add(password);panel.Children.Add(confirm);
+        var d=Dialog("App lock",Scroll(panel));d.PrimaryButtonText=appLockEnabled?"Save":"Enable";
         if(appLockEnabled)d.SecondaryButtonText="Disable";
         var result=await d.ShowAsync();
         if(result==ContentDialogResult.None)return;
         var old=current.Password;var next=password.Password;var repeat=confirm.Password;
         current.Password=password.Password=confirm.Password="";
-        if(result==ContentDialogResult.Primary&&(next.Length<6||next!=repeat)){status.Text="Use at least 6 characters and matching confirmation.";return;}
         bool disable=result==ContentDialogResult.Secondary;
+        bool policyOnly=appLockEnabled&&next.Length==0&&repeat.Length==0;
+        if(!disable&&(!policyOnly&&(next.Length<6||next!=repeat)||!double.IsFinite(attempts.Value)||!double.IsFinite(minutes.Value)||attempts.Value!=Math.Truncate(attempts.Value)||minutes.Value!=Math.Truncate(minutes.Value)||attempts.Value<1||attempts.Value>20||minutes.Value<1||minutes.Value>1440)){status.Text="Check the PIN confirmation, attempt limit and duration.";return;}
         if(appLockEnabled&&string.IsNullOrEmpty(old)){status.Text="Current PIN or password required.";return;}
-        bool ok=await Task.Run(()=>disable?Core.Call("app_lock_disable",("current",old)).GetBoolean():Core.Call("app_lock_set",("current",old),("password",next)).GetBoolean());
-        if(!ok){status.Text="Incorrect current PIN or password";return;}
-        appLockEnabled=!disable;status.Text=disable?"App lock disabled":"App lock enabled";
+        try{
+            int max=(int)attempts.Value,min=(int)minutes.Value;bool escalate=progressive.IsOn;
+            bool ok=await Task.Run(()=>disable?Core.Call("app_lock_disable",("current",old)).GetBoolean():Core.Call(policyOnly?"app_lock_configure":"app_lock_set",("current",old),("password",next),("max_attempts",max),("minutes",min),("progressive",escalate)).GetBoolean());
+            if(ok){appLockEnabled=!disable;status.Text=disable?"App lock disabled":"App lock settings saved";}
+            else status.Text="Incorrect current PIN or password";
+        }catch(Exception e){status.Text=e.Message;}
+        if(appLockEnabled){var state=Core.Call("app_lock_details");if(state.GetProperty("remaining_seconds").GetInt64()>0)ShowAppLock();else status.Text+=" · "+state.GetProperty("attempts_left").GetInt64()+" attempts left";}
     }
     private async Task Start() {
         StartupDiagnostics.Mark("Initialize data and Rust core");
@@ -581,11 +631,10 @@ internal sealed class BrowserWindow : Window
         foreach(var item in profiles)Core.Call("downloads_recover",("profile",item.GetProperty("id").GetInt64()));
         await SwitchProfile(profile);
         if(Uri.TryCreate(startupUrl,UriKind.Absolute,out var u)&&(u.Scheme=="https"||u.Scheme=="http"))await RequestNewTab(u.ToString());
-        status.Text="Ready";startupComplete=true;RefreshTabs();StartupDiagnostics.Mark("Browser ready");
+        status.Text="Ready";startupComplete=true;RefreshTabs();StartupDiagnostics.Mark("Browser ready");if(!StartupDiagnostics.IsTestLaunch)DispatcherQueue.TryEnqueue(async()=>{try{await UpdateSubscriptions();}catch{}});
     }
     private void CheckProfileSwitch(){
         if(tabs.Any(t=>t.Private))throw new InvalidOperationException("Close private tabs before switching profiles.");
-        if(subscriptionBusy)throw new InvalidOperationException("Wait for current background work.");
         if(liveDownloads.Values.Any(x=>x.State==CoreWebView2DownloadState.InProgress))throw new InvalidOperationException("Wait for or cancel active downloads before switching profiles.");
     }
     private async Task SwitchProfile(long id,long? target=null) {
@@ -829,9 +878,8 @@ internal sealed class BrowserWindow : Window
             engine.AddWebResourceRequestedFilter("*",CoreWebView2WebResourceContext.All);
             engine.WebResourceRequested+=(_,args)=>{
                 if(!policies.TryGetValue(owner,out var policy)){args.Response=environment.CreateWebResourceResponse(null,204,"No Content","");return;}
-                if(!policy.BlockAds||args.ResourceContext==CoreWebView2WebResourceContext.Document||!Uri.TryCreate(args.Request.Uri,UriKind.Absolute,out var u))return;
-                if(BlockRequest(owner,policy,args,t,u))
-                    args.Response=environment.CreateWebResourceResponse(null,204,"No Content","");
+                if(!policy.BlockAds||!Uri.TryCreate(args.Request.Uri,UriKind.Absolute,out var u))return;
+                if(BlockRequest(owner,policy,args,t,u)){t.BlockedRequests++;args.Response=environment.CreateWebResourceResponse(null,403,"Blocked by Mooncell","");}
             };
             engine.DOMContentLoaded+=async(_,_)=>await ApplyCosmetics(owner,engine);
             engine.FrameCreated+=(_,e)=>{
@@ -839,7 +887,7 @@ internal sealed class BrowserWindow : Window
                 frame.NavigationStarting+=(_,nav)=>destination=nav.Uri;
                 frame.DOMContentLoaded+=async(_,_)=>
                 {
-                    if(!Uri.TryCreate(destination,UriKind.Absolute,out var uri)||uri.Scheme is not ("http" or "https"))return;
+                    if(!Uri.TryCreate(destination,UriKind.Absolute,out var uri)||uri.Scheme is not ("http" or "https")||!policies.TryGetValue(owner,out var framePolicy)||Exempt(framePolicy,t.Url))return;
                     await ApplyCosmetics(owner,uri,async script=>await frame.ExecuteScriptAsync(script));
                 };
             };
@@ -861,7 +909,7 @@ internal sealed class BrowserWindow : Window
             engine.DocumentTitleChanged+=(_,_)=>{
                 if(closed||t.View!=v||t.Title==engine.DocumentTitle)return;t.Title=engine.DocumentTitle;Save(t,owner,false);if(startupComplete)QueueTabRefresh();
             };
-            engine.NavigationStarting+=(_,e)=>{if(!policies.TryGetValue(owner,out var policy)){e.Cancel=true;return;}if(active==t){status.Text="Loading…";progress.Visibility=Visibility.Visible;}if(policy.HttpsOnly&&e.Uri.StartsWith("http://",StringComparison.OrdinalIgnoreCase)){e.Cancel=true;engine.Navigate("https://"+e.Uri[7..]);}};
+            engine.NavigationStarting+=(_,e)=>{if(!policies.TryGetValue(owner,out var policy)){e.Cancel=true;return;}t.BlockedRequests=0;if(active==t){status.Text="Loading…";progress.Visibility=Visibility.Visible;}if(policy.HttpsOnly&&e.Uri.StartsWith("http://",StringComparison.OrdinalIgnoreCase)){e.Cancel=true;engine.Navigate("https://"+e.Uri[7..]);}};
             engine.NavigationCompleted+=async(_,e)=>{if(e.IsSuccess&&policies.TryGetValue(owner,out var policy)&&policy.Advanced)await ApplyCosmetics(owner,engine);if(!closed&&t.View==v&&active==t){progress.Visibility=Visibility.Collapsed;status.Text=e.IsSuccess?(t.Url.StartsWith("https://")?"HTTPS connection":t.Url.StartsWith("http://")?"HTTP — not encrypted":"Ready"):"Navigation error: "+e.WebErrorStatus;if(e.IsSuccess)await CapturePreview();}};
             if(navigate)engine.Navigate(t.Url);
             if(active==t)UpdateStartPage();
@@ -969,8 +1017,15 @@ internal sealed class BrowserWindow : Window
             DialogRow("privacy","Lock now","",Choose("Lock now"),appLockEnabled),
             DialogRow("privacy","Backup & Restore","All profiles",Choose("Encrypted backup"),portable),
             DialogRow("sync","Remote backup","",Choose("Remote backup"),portable),
-            DialogRow("privacy","Filter subscriptions","",Choose("Filter subscriptions")));
+            DialogRow("privacy","Filter subscriptions","",Choose("Filter subscriptions")),
+            DialogRow("privacy",active!=null&&policies.TryGetValue(profile,out var sitePolicy)&&Exempt(sitePolicy,active.Url)?"Enable blocking on this site":"Pause blocking on this site",active!=null?active.BlockedRequests+" requests blocked":"",Choose("Toggle site blocking"),regular&&blockAds&&active!=null&&Uri.TryCreate(active.Url,UriKind.Absolute,out var siteUri)&&(siteUri.Scheme is "http" or "https")&&siteUri.IdnHost.Contains('.')));
+        if(regular&&blockAds&&Setting("javascript")=="true"&&active!=null&&Uri.TryCreate(active.Url,UriKind.Absolute,out var pickUri)&&(pickUri.Scheme is "http" or "https")&&pickUri.IdnHost.Contains('.')&&policies.TryGetValue(profile,out var pickPolicy)&&!Exempt(pickPolicy,active.Url)){
+            panel.Children.Add(DialogRow("privacy",pickerTab==active&&pickerUrl==active.Url?"Save picked element":"Block an element","",Choose("Pick element")));
+            if(pickerTab==active)panel.Children.Add(DialogRow("close","Cancel element picker","",Choose("Cancel picker")));
+        }
         await d.ShowAsync();
+        if(chosen=="Pick element")await PickElement();
+        if(chosen=="Cancel picker")await StopPicker();
         if(chosen=="New tab")await RequestNewTab();
         if(chosen=="New private tab")await AddTab(true);
         if(chosen=="Extensions")await Extensions();
@@ -978,6 +1033,12 @@ internal sealed class BrowserWindow : Window
         if(chosen=="Settings")await Settings();
         if(chosen=="Lock now"&&appLockEnabled)ShowAppLock();
         if(chosen=="Filter subscriptions")await SubscriptionSettings();
+        if(chosen=="Toggle site blocking"&&active is {Private:false} tab&&Uri.TryCreate(tab.Url,UriKind.Absolute,out var site)&&policies.TryGetValue(profile,out var policy)){
+            var host=site.IdnHost.ToLowerInvariant().TrimEnd('.');
+            var exceptions=policy.Exceptions.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if(Exempt(policy,tab.Url))exceptions.RemoveWhere(x=>host.Equals(x,StringComparison.OrdinalIgnoreCase)||host.EndsWith("."+x,StringComparison.OrdinalIgnoreCase));else exceptions.Add(host);
+            SetSetting("filter_exceptions",string.Join("\n",exceptions));tab.View?.Reload();
+        }
         if(chosen=="Encrypted backup")await WorkspaceBackup();
         if(chosen=="Remote backup")await RemoteBackup();
         if(chosen=="Pin / group tab")await TabMeta();
@@ -1214,7 +1275,7 @@ internal sealed class BrowserWindow : Window
             var options=environment.CreateCoreWebView2ControllerOptions();options.ProfileName="profile-"+target;
             await view.EnsureCoreWebView2Async(environment,options);view.CoreWebView2.Profile.Delete();
         }finally{webHost.Children.Remove(view);view.Close();}
-        Core.Call("delete_profile",("profile",target));policies.Remove(target);RefreshTabs();
+        Core.Call("delete_profile",("profile",target));policies.Remove(target);BlockingWorker.Clear(target);RefreshTabs();
         try{Core.Call("engine_clear",("profile",target));}catch{}
         try{File.Delete(Path.Combine(Core.Data,$"extensions-{target}.json"));}catch{}
         try{Directory.Delete(Path.Combine(Core.Data,"managed-extensions",target.ToString()),true);}catch{}
@@ -1246,7 +1307,7 @@ internal sealed class BrowserWindow : Window
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.21","Mooncell",()=>{},false));
+                DialogRow("info","Version 0.8.22","Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
             if(selected=="profiles"){await Profiles();return;}
@@ -1324,7 +1385,8 @@ internal sealed class BrowserWindow : Window
             panel.Children.Add(limit);panel.Children.Add(new TextBlock{Text="Inactive tabs reload when needed; saved tab records remain available.",TextWrapping=TextWrapping.Wrap,Opacity=.8});setters.Add(()=>SetSetting("tab_limit",((int)limit.Value).ToString()));
         }
         if(section=="privacy"){
-            Toggle("Tracking protection","tracking");Toggle("Content blocking","ad_block");Toggle("Advanced Rust blocker","advanced_block","More extensive rules, higher overhead");Toggle("JavaScript","javascript");Toggle("HTTPS-only navigation","https_only");Toggle("Password saving and autofill","passwords");
+            Toggle("Tracking protection","tracking");Toggle("Content blocking","ad_block");Toggle("Advanced Rust blocker","advanced_block","Required for uBlock and EasyList subscriptions");Toggle("uBlock & EasyList protection","builtin_filters","Automatically refresh upstream lists");Toggle("JavaScript","javascript");Toggle("HTTPS-only navigation","https_only");Toggle("Password saving and autofill","passwords");
+            var exceptions=new TextBox{Header="Sites with blocking paused (one lowercase domain per line)",Text=Setting("filter_exceptions"),AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,Height=80};panel.Children.Add(exceptions);setters.Add(()=>SetSetting("filter_exceptions",string.Join("\n",exceptions.Text.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries).Select(x=>x.Trim().ToLowerInvariant()).Where(x=>x.Length>0).Distinct())));
             var filterText=new TextBox{Header="Custom network and cosmetic filters",Text=Core.Call("filter_source",("profile",profile)).GetString()??"",AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,Height=130};panel.Children.Add(filterText);
             panel.Children.Add(new TextBlock{Text="Hosts, domain rules, paths, supported resource types and CSS selectors. Reload pages after saving.",TextWrapping=TextWrapping.Wrap,Opacity=.75});
             var importRules=new Button{Content="Import filter file…",CornerRadius=new CornerRadius(16)};

@@ -1,6 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 mod backup;
 mod workspace_backup;
+mod customization;
 mod filters;
 mod advanced;
 mod app_lock;
@@ -120,7 +121,7 @@ fn valid_setting(key:&str,value:&str)->bool {
         "toolbar"=>matches!(value,"top"|"bottom"),
         "homepage"=>value.is_empty() || web_url(value),
         "custom_search"=>value.len()<2048 && value.contains("{query}") && url::Url::parse(&value.replace("{query}","test")).is_ok_and(|u|u.scheme()=="https"&&u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none()),
-        _=>false
+        _=>customization::valid_preference(key,value)
     }
 }
 fn web_url(value:&str)->bool {
@@ -165,6 +166,7 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
             } else {Ok(json!(address(input)))}
         },
         "block_hosts" => Ok(serde_json::from_str(include_str!("../../android/app/src/main/assets/blocker/hosts.json"))?),
+        "customization_get"|"customization_save"|"customization_inherit"|"customization_presets"=>customization::dispatch(db,v),
         "export_workspace" => workspace_backup::export(db,v),
         "preview_workspace" => workspace_backup::preview(v),
         "restore_workspace" => workspace_backup::restore(db,v),
@@ -348,7 +350,8 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                     tx.commit()?;Ok(json!(true))
                 }
                 "history" => rows(db,"SELECT id,url,title FROM history WHERE profile=? ORDER BY id DESC LIMIT 500",p),
-                "shortcuts" => rows(db,"SELECT id,url,title FROM shortcuts WHERE profile=? ORDER BY id",p),
+                "shortcuts" => customization::ordered_shortcuts(db,p,rows(db,"SELECT id,url,title FROM shortcuts WHERE profile=? ORDER BY id",p)?),
+                "shortcut_move" => customization::move_shortcut(db,p,int_arg(v,"id")?,int_arg(v,"direction")?),
                 "shortcut_add" => {
                     let title=str_arg(v,"title")?.trim();let url=str_arg(v,"url")?.trim();
                     if title.is_empty()||title.chars().count()>64||!web_url(url){return Err("Enter a name (1–64 characters) and HTTP(S) URL".into())}

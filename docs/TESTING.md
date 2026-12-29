@@ -115,3 +115,10 @@ The external profile test now asserts that creating and switching between native
 - Test profile-scoped connection settings 1–4 and per-transfer speed limits including 0 (unlimited). Verify output hash against test fixture under cap/uncapped, pause/resume, changed validator rejection and range fallback. Native Windows website operations retain engine behavior; private Windows website source editing is unavailable.
 - Upgrade a v4 database with old download rows, verify additive v5 migration; export/restore new details and old backup without details, check profile isolation and cascade removal. Private metadata must never enter SQLite. Explicitly copied URLs may remain in the OS clipboard.
 - Native SDK and device checks remain necessary for popup UI, network behavior and measured throughput.
+
+## v0.8.22 lockout and content protection
+
+- Rust tests: new policy delay, authentication, lockout attempts, backup exclusion, curated cache and independent profile opt-outs, rule sanitization and picked cosmetic rules.
+- Workspace SQLite persistence test: v5 → v6 additive schema, preserve credentials, lockout deadline and preferences after abrupt process exit.
+- Device acceptance: enable lock with three tries and 10 minutes, fail three times, force-stop and reopen, verify countdown; after expiry fail another batch, verify 20-minute lockout; authenticate and verify next lockout resets. Change only lockout settings using current credential. Reject changes while locked.
+- Start regular profiles A/B, refresh built-in lists (check list cache status), toggle protection and pause one website independently, reload and inspect blocked request count. Pick an element and check it is hidden after reload only in that profile. Switch live tabs and verify correct rules. Disable protection, reload, and check page is restored. Private tabs must not write rules or visit statistics. Compare memory and load times with protection off/on. Native device checks remain required.

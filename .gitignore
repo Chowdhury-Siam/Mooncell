@@ -11,3 +11,4 @@ artifacts/
 *.keystore
 *.p12
 *.pfx
+.ci-native/

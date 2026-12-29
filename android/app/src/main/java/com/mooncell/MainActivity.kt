@@ -26,6 +26,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.ScrollState
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -1253,7 +1262,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @OptIn(ExperimentalMaterial3Api::class)
     private var pickerTab by mutableStateOf<Tab?>(null)
     private var pickerUrl=""
     private fun stopPicker(){
@@ -1280,6 +1288,7 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    @OptIn(ExperimentalMaterial3Api::class)
     @Composable private fun BrowserMenu(){
         val privateMode=selected?.privateMode==true
         ModalBottomSheet(onDismissRequest={panel=""},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true),containerColor=MaterialTheme.colorScheme.surface,shape=RoundedCornerShape(topStart=32.dp,topEnd=32.dp)){
@@ -1332,49 +1341,129 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable private fun ProfileSettings(){
+    @Composable private fun ProfileSettings(scroll:ScrollState?){
         var menuId by remember{mutableStateOf<Long?>(null)}
         var renameTarget by remember{mutableStateOf<Profile?>(null)}
         var renameName by remember{mutableStateOf("")}
         var dragging by remember{mutableStateOf<Long?>(null)}
+        var settling by remember{mutableStateOf(false)}
+        var dragTop by remember{mutableFloatStateOf(0f)}
+        var preview by remember{mutableStateOf<List<Long>>(emptyList())}
+        var listCoordinates by remember{mutableStateOf<LayoutCoordinates?>(null)}
+        val scope=rememberCoroutineScope()
+        val density=LocalDensity.current
+        val haptic=LocalHapticFeedback.current
+        val rowHeight=72.dp*density.fontScale.coerceAtLeast(1f)
+        val gap=6.dp
+        val step=with(density){(rowHeight+gap).toPx()}
+        val committed=profiles.map{it.id}
+        val order=if(dragging!=null&&preview.size==committed.size)preview else committed
         val protectedId=profiles.minOfOrNull{it.id}
-        ChromeSection("Your profiles"){
-            profiles.forEach{p->key(p.id){
-                var rowHeight by remember{mutableIntStateOf(0)}
-                val index=profiles.indexOfFirst{it.id==p.id}
-                val highlight by animateColorAsState(if(dragging==p.id)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,tween(120),label="profile drag")
-                Box(Modifier.fillMaxWidth()){
-                    Row(Modifier.fillMaxWidth().background(highlight).onSizeChanged{rowHeight=it.height},verticalAlignment=Alignment.CenterVertically){
-                        Column(Modifier.weight(1f)){
-                            ChromeRow(p.name,if(p.id==profile)"Currently active" else "Switch profile","profile",onLongClick={menuId=p.id}){
-                                if(dragging==null)safe{switchProfile(p.id)}
-                            }
-                        }
-                        if(profiles.size>1)Box(Modifier.size(48.dp).semantics{
-                            contentDescription="Reorder ${p.name}"
-                            customActions=buildList{
-                                if(index>0)add(CustomAccessibilityAction("Move up"){safe{if(moveProfile(p.id,-1))persistProfileOrder()};true})
-                                if(index<profiles.lastIndex)add(CustomAccessibilityAction("Move down"){safe{if(moveProfile(p.id,1))persistProfileOrder()};true})
-                            }
-                        }.pointerInput(p.id){
-                            var distance=0f
-                            detectDragGesturesAfterLongPress(
-                                onDragStart={distance=0f;dragging=p.id;menuId=null},
-                                onDragEnd={dragging=null;safe{persistProfileOrder()}},
-                                onDragCancel={dragging=null;safe{refreshProfiles()}}
-                            ){change,amount->
-                                change.consume()
-                                distance+=amount.y
-                                val step=rowHeight.toFloat().coerceAtLeast(1f)
-                                while(distance>=step){if(!moveProfile(p.id,1)){distance=0f;break};distance-=step}
-                                while(distance<=-step){if(!moveProfile(p.id,-1)){distance=0f;break};distance+=step}
-                            }
-                        },contentAlignment=Alignment.Center){
-                            Icon(chromeIcon("reorder"),null,Modifier.size(22.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        else ChromeButton("menu","Profile options",{menuId=p.id})
+        fun moveFinger(delta:Float){
+            val id=dragging?:return
+            if(settling)return
+            dragTop=(dragTop+delta).coerceIn(0f,step*(preview.size-1).coerceAtLeast(0))
+            val next=ProfileDragOrder.move(preview,id,ProfileDragOrder.slot(dragTop,step,preview.size))
+            if(next!==preview){preview=next;haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)}
+        }
+        fun finishDrag(commit:Boolean){
+            val id=dragging?:return
+            if(settling)return
+            settling=true
+            // Commit exactly once on release. Cancellation never changes saved order.
+            if(commit&&preview!=profiles.map{it.id})safe{
+                try{NativeCore.call("reorder_profiles","ids" to JSONArray(preview))}
+                finally{refreshProfiles()}
+            }
+            preview=profiles.map{it.id}
+            val target=preview.indexOf(id)
+            if(target<0){dragging=null;settling=false;return}
+            scope.launch{
+                try{
+                    Animatable(dragTop).animateTo(target*step,spring(dampingRatio=Spring.DampingRatioNoBouncy,stiffness=Spring.StiffnessMediumLow)){
+                        dragTop=value
                     }
-                    DropdownMenu(expanded=menuId==p.id,onDismissRequest={menuId=null}){
+                }finally{dragging=null;settling=false;preview=emptyList()}
+            }
+        }
+        // Auto-scroll only while a finger is holding a row, including long profile lists.
+        LaunchedEffect(dragging,settling,scroll,step){
+            if(dragging==null||settling||scroll==null)return@LaunchedEffect
+            val edge=with(density){60.dp.toPx()}
+            val maxSpeed=with(density){500.dp.toPx()}
+            var previous=0L
+            while(dragging!=null&&!settling){
+                val time=withFrameNanos{it}
+                val dt=if(previous==0L)0f else ((time-previous)/1_000_000_000f).coerceIn(0f,.05f)
+                previous=time
+                val coords=listCoordinates?:continue
+                if(!coords.isAttached)continue
+                val bounds=coords.boundsInWindow()
+                val origin=coords.positionInWindow().y
+                val finger=origin+dragTop+step/2
+                val speed=when{
+                    bounds.top>origin+1f&&finger<bounds.top+edge->-maxSpeed*((bounds.top+edge-finger)/edge).coerceIn(0f,1f)
+                    bounds.bottom<origin+step*preview.size-1f&&finger>bounds.bottom-edge->maxSpeed*((finger-bounds.bottom+edge)/edge).coerceIn(0f,1f)
+                    else->0f
+                }
+                if(speed!=0f&&dt>0f){val moved=scroll.scrollBy(speed*dt);if(moved!=0f)moveFinger(moved)}
+            }
+        }
+        Text("Your profiles",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary,modifier=Modifier.padding(start=12.dp))
+        // Each card owns a stable absolute slot. The actively held card is NOT
+        // interpolated: it tracks the finger directly while other cards spring.
+        Box(Modifier.fillMaxWidth().height((rowHeight+gap)*profiles.size.toFloat()).onGloballyPositioned{listCoordinates=it}){
+            profiles.forEach{p->key(p.id){
+                val index=order.indexOf(p.id).coerceAtLeast(0)
+                val held=dragging==p.id
+                var handleCoordinates by remember{mutableStateOf<LayoutCoordinates?>(null)}
+                val lifted=held&&!settling
+                val slotY by animateFloatAsState(index*step,spring(dampingRatio=Spring.DampingRatioNoBouncy,stiffness=Spring.StiffnessMedium),label="profile slot")
+                val scale by animateFloatAsState(if(lifted)1.035f else 1f,spring(stiffness=Spring.StiffnessMedium),label="profile lift")
+                val shadow by animateDpAsState(if(lifted)12.dp else 0.dp,spring(stiffness=Spring.StiffnessMedium),label="profile elevation")
+                val highlight by animateColorAsState(if(held)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,tween(160),label="profile drag")
+                Box(Modifier.fillMaxWidth().height(rowHeight).zIndex(if(held)2f else 0f)
+                    .offset{IntOffset(0,(if(held)dragTop else slotY).roundToInt())}
+                    .graphicsLayer{scaleX=scale;scaleY=scale}){
+                    Surface(Modifier.fillMaxSize(),shape=RoundedCornerShape(20.dp),color=highlight,shadowElevation=shadow,
+                        border=if(held)androidx.compose.foundation.BorderStroke(1.dp,MaterialTheme.colorScheme.primary)else null){
+                        Row(Modifier.fillMaxSize(),verticalAlignment=Alignment.CenterVertically){
+                            Column(Modifier.weight(1f)){
+                                ChromeRow(p.name,if(p.id==profile)"Currently active" else "Switch profile","profile",onLongClick={if(dragging==null)menuId=p.id}){
+                                    if(dragging==null)safe{switchProfile(p.id)}
+                                }
+                            }
+                            if(profiles.size>1)Box(Modifier.size(48.dp).semantics{
+                                contentDescription="Reorder ${p.name}"
+                                customActions=buildList{
+                                    if(index>0&&dragging==null)add(CustomAccessibilityAction("Move up"){safe{if(moveProfile(p.id,-1))persistProfileOrder()};true})
+                                    if(index<profiles.lastIndex&&dragging==null)add(CustomAccessibilityAction("Move down"){safe{if(moveProfile(p.id,1))persistProfileOrder()};true})
+                                }
+                            }.onGloballyPositioned{handleCoordinates=it}.pointerInput(p.id,step){
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart={
+                                        if(dragging==null){
+                                            preview=profiles.map{it.id};dragTop=slotY
+                                            dragging=p.id;settling=false;menuId=null
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        }
+                                    },
+                                    onDragEnd={if(dragging==p.id)finishDrag(true)},
+                                    onDragCancel={if(dragging==p.id)finishDrag(false)}
+                                ){change,amount->
+                                    if(dragging==p.id&&!settling){
+                                        val coords=handleCoordinates
+                                        val delta=if(coords!=null&&coords.isAttached)(coords.localToWindow(change.position)-coords.localToWindow(change.previousPosition)).y else amount.y
+                                        change.consume();moveFinger(delta)
+                                    }
+                                }
+                            },contentAlignment=Alignment.Center){
+                                Icon(chromeIcon("reorder"),null,Modifier.size(22.dp),tint=if(held)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            else ChromeButton("menu","Profile options",{menuId=p.id})
+                        }
+                    }
+                    DropdownMenu(expanded=menuId==p.id&&dragging==null,onDismissRequest={menuId=null}){
                         DropdownMenuItem(text={Text("Rename")},leadingIcon={Icon(chromeIcon("edit"),null)},onClick={menuId=null;renameName=p.name;renameTarget=p})
                         DropdownMenuItem(text={Text("Delete")},leadingIcon={Icon(chromeIcon("delete"),null)},enabled=p.id!=protectedId,onClick={menuId=null;removeProfile(p.id)})
                         if(profiles.size>1){
@@ -1387,8 +1476,8 @@ class MainActivity : ComponentActivity() {
             }}
         }
         Text("Hold a profile for options. Hold and drag its handle to reorder.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant,modifier=Modifier.padding(horizontal=12.dp))
-        OutlinedTextField(entry,{entry=it},label={Text("New profile name")},singleLine=true,modifier=Modifier.fillMaxWidth())
-        Button(onClick={safe{val id=(NativeCore.call("create_profile","name" to entry) as Number).toLong();entry="";refreshProfiles();switchProfile(id)}},enabled=entry.isNotBlank()){Text("Create profile")}
+        OutlinedTextField(entry,{entry=it},label={Text("New profile name")},singleLine=true,enabled=dragging==null,modifier=Modifier.fillMaxWidth())
+        Button(onClick={safe{val id=(NativeCore.call("create_profile","name" to entry) as Number).toLong();entry="";refreshProfiles();switchProfile(id)}},enabled=entry.isNotBlank()&&dragging==null){Text("Create profile")}
         renameTarget?.let{target->
             AlertDialog(onDismissRequest={renameTarget=null},shape=RoundedCornerShape(30.dp),title={Text("Rename profile")},
                 text={OutlinedTextField(renameName,{renameName=it},label={Text("Profile name")},singleLine=true,modifier=Modifier.fillMaxWidth())},
@@ -1399,14 +1488,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable private fun PanelContent(){
+    @Composable private fun PanelContent(scroll:ScrollState?=null){
                 when(panel) {
                     "chooseProfile" -> {
                         profiles.forEach { p ->
                             ChromeRow(p.name,if(p.id==profile)"Current profile" else "Open in this profile","profile"){safe{createTabFor(p.id,pendingTabUrl)}}
                         }
                     }
-                    "profiles" -> ProfileSettings()
+                    "profiles" -> ProfileSettings(scroll)
                     "tabmeta" -> {
                         selected?.let{tab->
                             FilterChip(selected=tab.pinned,onClick={safe{tab.pinned=!tab.pinned;tabMeta(tab)}},label={Text("Pinned")})
@@ -1511,7 +1600,7 @@ class MainActivity : ComponentActivity() {
                     "settingsAbout" -> {
                         ChromeSection("App"){
                             ChromeRow("Default browser","Android system settings","settings"){safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))}}
-                            ChromeRow("Version","0.8.22","info",enabled=false){}
+                            ChromeRow("Version","0.8.24","info",enabled=false){}
                         }
                     }
                     "shortcuts" -> {
@@ -1943,7 +2032,7 @@ class MainActivity : ComponentActivity() {
                         Text(panelTitle(),style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f).padding(start=6.dp))
                         ChromeButton("close","Close page",{clearWorkspacePreview();panel="";settingsContext=false;entry="";backupPassword="";remoteToken=""},enabled=!backupBusy)
                     }
-                    key(panel){Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=10.dp).mooncellEnter(panel),verticalArrangement=Arrangement.spacedBy(18.dp)){PanelContent();Spacer(Modifier.height(12.dp))}}
+                    key(panel){val panelScroll=rememberScrollState();Column(Modifier.fillMaxSize().verticalScroll(panelScroll).padding(horizontal=16.dp,vertical=10.dp).mooncellEnter(panel),verticalArrangement=Arrangement.spacedBy(18.dp)){PanelContent(panelScroll);Spacer(Modifier.height(12.dp))}}
                 }else TabOverview()
             }
           }

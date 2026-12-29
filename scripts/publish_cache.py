@@ -7,14 +7,36 @@ import sys
 
 def manifest(root):
     root = Path(root)
+    if not root.is_dir():
+        raise ValueError(f"Windows publish directory missing: {root}")
     files = {}
+    nonempty = set()
     for p in sorted(root.rglob("*")):
         if p.is_file():
+            # Windows resolves payload paths case-insensitively. Normalize the
+            # manifest consistently on both write and restore, including on
+            # case-sensitive hosts used by the regression tests.
+            key = p.relative_to(root).as_posix().casefold()
+            if key in files:
+                raise ValueError(f"Ambiguous case-insensitive Windows path: {key}")
             with p.open("rb") as f:
-                files[p.relative_to(root).as_posix()] = hashlib.file_digest(f, "sha256").hexdigest()
-    required = {"Mooncell.exe", "browser_core.dll", "Mooncell.pri", "resources.pri", "Microsoft.UI.Xaml.dll"}
-    if not required <= files.keys():
-        raise ValueError("Incomplete Windows publish")
+                files[key] = hashlib.file_digest(f, "sha256").hexdigest()
+            if p.stat().st_size:
+                nonempty.add(key)
+    required = {
+        "mooncell.exe", "browser_core.dll", "hostfxr.dll", "coreclr.dll",
+        "microsoft.ui.xaml.dll", "mooncell.pri", "resources.pri",
+        "vcruntime140.dll", "assets/mooncell.ico",
+    }
+    missing = required - files.keys()
+    empty = (required & files.keys()) - nonempty
+    if missing or empty:
+        details = []
+        if missing:
+            details.append("missing: " + ", ".join(sorted(missing)))
+        if empty:
+            details.append("empty: " + ", ".join(sorted(empty)))
+        raise ValueError("Incomplete Windows publish (" + "; ".join(details) + ")")
     return files
 
 

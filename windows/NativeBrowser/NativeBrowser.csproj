@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>0.8.22</Version>
+    <Version>0.8.24</Version>
     <AssemblyName>Mooncell</AssemblyName>
     <RootNamespace>NativeBrowser</RootNamespace>
     <Product>Mooncell</Product>

@@ -219,12 +219,13 @@ jobs:
           path: |
             artifacts/windows
             artifacts/windows-cache-manifest.json
-          key: mooncell-win-publish-v1-${{ runner.arch }}-${{ steps.win-env.outputs.id }}-${{ hashFiles('windows/NativeBrowser/**', 'android/app/src/main/assets/blocker/element-picker.js', '**/Directory.Build.*', '**/Directory.Packages.props', '**/NuGet.Config', '**/global.json', '.github/workflows/build.yml', 'scripts/publish_cache.py') }}
+          key: mooncell-win-publish-v2-${{ runner.arch }}-${{ steps.win-env.outputs.id }}-${{ hashFiles('windows/NativeBrowser/**', 'android/app/src/main/assets/blocker/element-picker.js', '**/Directory.Build.*', '**/Directory.Packages.props', '**/NuGet.Config', '**/global.json', '.github/workflows/build.yml', 'scripts/publish_cache.py') }}
       - name: Validate cached Windows publish
         id: publish-valid
         if: steps.win-publish.outputs.cache-hit == 'true'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           python scripts/publish_cache.py verify artifacts/windows artifacts/windows-cache-manifest.json
           if ($LASTEXITCODE -eq 0) {
             "valid=true" >> $env:GITHUB_OUTPUT
@@ -267,10 +268,12 @@ jobs:
             throw "WebView2 bootstrapper Microsoft signature verification failed"
           }
       - name: Record unsigned Windows publish integrity
+        id: publish-manifest
+        continue-on-error: true
         if: env.CI_COLD != 'true' && steps.win-publish.outputs.cache-hit != 'true' && steps.win-publish.outputs.cache-primary-key != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         run: python scripts/publish_cache.py write artifacts/windows artifacts/windows-cache-manifest.json
       - name: Save unsigned Windows publish
-        if: env.CI_COLD != 'true' && steps.win-publish.outputs.cache-hit != 'true' && steps.win-publish.outputs.cache-primary-key != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: steps.publish-manifest.outcome == 'success' && env.CI_COLD != 'true' && steps.win-publish.outputs.cache-hit != 'true' && steps.win-publish.outputs.cache-primary-key != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: actions/cache/save@v4
         continue-on-error: true
         with:

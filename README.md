@@ -9,6 +9,8 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 
 ## CI build optimization (v0.8.24 unchanged)
 
+- CI hotfix: case-insensitive Windows publish manifest, detailed missing/empty file diagnostics, and non-blocking optional cache recording.
+
 - Persistent target-specific Rust, sccache, Android SDK/Gradle and NuGet caches; exact unsigned native library and Windows publish reuse.
 - Platform-aware build selection outside release refs; all main/tag/manual builds retain complete artifacts, signing, installation/startup tests and immutable releases.
 - Optional cold/warm benchmark in GitHub Actions. See [CI optimization and measurement](docs/CI_OPTIMIZATION.md).

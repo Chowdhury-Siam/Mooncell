@@ -57,6 +57,8 @@ internal sealed partial class BrowserWindow
         if(customizationTop!=null)Grid.SetRow(customizationTop,Ui("strip_position")=="bottom"?4:0);
         if(customizationToolbar!=null)Grid.SetRow(customizationToolbar,Ui("toolbar_position")=="bottom"?3:1);
         if(customizationScroller!=null)customizationScroller.Visibility=UiOn("strip_visible")?Visibility.Visible:Visibility.Collapsed;
+        if(stripAdd!=null)stripAdd.Visibility=UiOn("strip_visible")?Visibility.Visible:Visibility.Collapsed;
+        QueueTabStripLayout(true);
         address.FontSize=14*UiScale;addressTray.CornerRadius=new(Ui("address_style") switch{"flat"=>4,"rounded"=>UiRadius,_=>28});
         address.CornerRadius=addressTray.CornerRadius;pageFrame.CornerRadius=new(UiRadius);profileButton.CornerRadius=new(UiRadius);
         if(customizationControls!=null&&customizationRefresh!=null){

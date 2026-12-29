@@ -14,13 +14,14 @@ fn open(path: &str) -> Result<Connection> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     // Schema is installed once per database, not on every address/title event.
     let installed:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
-    if installed>=5{return Ok(db)}
+    if installed>=6{return Ok(db)}
+    if installed==5{upgrade_security(&db)?;return Ok(db)}
     if installed==4{
-        db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS download_details(id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,source TEXT NOT NULL DEFAULT '',final_url TEXT NOT NULL DEFAULT '',mime TEXT NOT NULL DEFAULT '',server TEXT NOT NULL DEFAULT '',connections INTEGER NOT NULL DEFAULT 0,limit_kib INTEGER NOT NULL DEFAULT 0); PRAGMA user_version=5; COMMIT;")?;return Ok(db)
+        db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS download_details(id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,source TEXT NOT NULL DEFAULT '',final_url TEXT NOT NULL DEFAULT '',mime TEXT NOT NULL DEFAULT '',server TEXT NOT NULL DEFAULT '',connections INTEGER NOT NULL DEFAULT 0,limit_kib INTEGER NOT NULL DEFAULT 0); PRAGMA user_version=5; COMMIT;")?;upgrade_security(&db)?;return Ok(db)
     }
     if installed==3{
         db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS app_lock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),salt BLOB NOT NULL,digest BLOB NOT NULL,failures INTEGER NOT NULL DEFAULT 0,retry_after INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS history_profile_url ON history(profile,url,id); CREATE TABLE IF NOT EXISTS download_details(id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,source TEXT NOT NULL DEFAULT '',final_url TEXT NOT NULL DEFAULT '',mime TEXT NOT NULL DEFAULT '',server TEXT NOT NULL DEFAULT '',connections INTEGER NOT NULL DEFAULT 0,limit_kib INTEGER NOT NULL DEFAULT 0); PRAGMA user_version=5; COMMIT;")?;
-        return Ok(db)
+        upgrade_security(&db)?;return Ok(db)
     }
     db.execute_batch("PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE);
@@ -50,8 +51,13 @@ fn open(path: &str) -> Result<Connection> {
     if version<1 {
         db.execute_batch("BEGIN IMMEDIATE; DROP TABLE IF EXISTS sync_pending; DROP TABLE IF EXISTS sync_state; PRAGMA user_version=1; COMMIT;")?;
     }
-    db.pragma_update(None,"user_version",5)?;
+    upgrade_security(&db)?;
+    db.pragma_update(None,"user_version",6)?;
     Ok(db)
+}
+fn upgrade_security(db:&Connection)->Result<()>{
+    db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS app_lock_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),max_attempts INTEGER NOT NULL DEFAULT 5,minutes INTEGER NOT NULL DEFAULT 10,progressive INTEGER NOT NULL DEFAULT 1); CREATE TABLE IF NOT EXISTS builtin_filter_cache(url TEXT PRIMARY KEY,body TEXT NOT NULL,updated INTEGER NOT NULL); PRAGMA user_version=6; COMMIT;")?;
+    Ok(())
 }
 fn str_arg<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().ok_or_else(|| format!("Missing string: {key}").into())
@@ -98,7 +104,7 @@ fn rows(db: &Connection, sql: &str, p: i64) -> Result<Value> {
     let values = stmt.query_map([p], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"url":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!(values))
 }
-fn default_preference(key:&str)->String{ match key {"search"=>"duckduckgo","theme"=>"system","tracking"=>"true","ad_block"=>"false","advanced_block"=>"false","javascript"=>"true","tab_limit"=>"3","https_only"=>"false","toolbar"=>"bottom","passwords"=>"false","download_connections"=>"4","download_limit_kib"=>"0",_=>""}.into() }
+fn default_preference(key:&str)->String{ match key {"search"=>"duckduckgo","theme"=>"system","tracking"=>"true","ad_block"=>"true","advanced_block"=>"true","builtin_filters"=>"true","filter_exceptions"=>"","javascript"=>"true","tab_limit"=>"3","https_only"=>"false","toolbar"=>"bottom","passwords"=>"false","download_connections"=>"4","download_limit_kib"=>"0",_=>""}.into() }
 fn preference(db:&Connection,p:i64,key:&str)->Result<String>{
     Ok(db.prepare_cached("SELECT value FROM preferences WHERE profile=? AND key=?")?.query_row(params![p,key],|r|r.get(0)).optional()?.unwrap_or_else(||default_preference(key)))
 }
@@ -106,7 +112,8 @@ fn valid_setting(key:&str,value:&str)->bool {
     match key {
         "search"=>SEARCH_ENGINES.iter().any(|(id,_,_,_)|*id==value),
         "theme"=>matches!(value,"light"|"dark"|"system"),
-        "tracking"|"ad_block"|"advanced_block"|"javascript"|"https_only"|"passwords"=>matches!(value,"true"|"false"),
+        "tracking"|"ad_block"|"advanced_block"|"builtin_filters"|"javascript"|"https_only"|"passwords"=>matches!(value,"true"|"false"),
+        "filter_exceptions"=>value.len()<=16_384 && value.lines().all(filters::valid_exception),
         "download_connections"=>value.parse::<u8>().is_ok_and(|n|(1..=4).contains(&n)),
         "download_limit_kib"=>value.parse::<u32>().is_ok_and(|n|n<=102400),
         "tab_limit"=>value.parse::<u8>().is_ok_and(|n|(1..=12).contains(&n)),
@@ -147,7 +154,7 @@ fn downloads(db:&Connection,p:i64)->Result<Value>{
 fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
     let op = str_arg(v,"op")?;
     match op {
-        "app_lock_status"|"app_lock_verify"|"app_lock_set"|"app_lock_disable"=>app_lock::dispatch(db,v),
+        "app_lock_status"|"app_lock_details"|"app_lock_verify"|"app_lock_set"|"app_lock_disable"|"app_lock_configure"=>app_lock::dispatch(db,v),
         "search_engines" => Ok(json!(SEARCH_ENGINES.iter().map(|(id,name,_,_)|json!({"id":id,"name":name})).collect::<Vec<_>>())),
         "resolve" => {
             let input=str_arg(v,"input")?;
@@ -235,7 +242,7 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                 }
                 "settings" => {
                     let mut result=serde_json::Map::new();
-                    for key in ["search","custom_search","theme","tracking","ad_block","advanced_block","javascript","tab_limit","https_only","homepage","toolbar","passwords","download_connections","download_limit_kib"] {
+                    for key in ["search","custom_search","theme","tracking","ad_block","advanced_block","builtin_filters","filter_exceptions","javascript","tab_limit","https_only","homepage","toolbar","passwords","download_connections","download_limit_kib"] {
                         result.insert(key.into(),json!(default_preference(key)));
                     }
                     let mut stmt=db.prepare_cached("SELECT key,value FROM preferences WHERE profile=?")?;
@@ -257,6 +264,9 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                 }
                 "filter_source" => filters::source(db,p),
                 "filter_bundle" => filters::bundle(db,p),
+                "filter_add_cosmetic" => filters::add_cosmetic(db,p,str_arg(v,"domain")?,str_arg(v,"selector")?),
+                "builtin_filter_status" => filters::builtin_status(db),
+                "builtin_filter_set" => filters::builtin_set(db,str_arg(v,"url")?,str_arg(v,"body")?),
                 "filter_subscriptions" => filters::subscriptions(db,p),
                 "filter_subscription_set" => filters::subscription_set(db,p,str_arg(v,"url")?,str_arg(v,"body")?),
                 "filter_subscription_remove" => {db.execute("DELETE FROM filter_subscriptions WHERE profile=? AND url=?",params![p,str_arg(v,"url")?])?;Ok(json!(true))}
@@ -577,7 +587,7 @@ mod tests {
             }
             {
                 let db=open(filename).unwrap();
-                assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),5);
+                assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),6);
                 assert_eq!(db.query_row("SELECT COUNT(*) FROM profiles",[],|r|r.get::<_,i64>(0)).unwrap(),2);
                 assert_eq!(db.query_row("SELECT name FROM profiles WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"Work");
                 assert_eq!(db.query_row("SELECT title FROM tabs WHERE id=10 AND profile=2",[],|r|r.get::<_,String>(0)).unwrap(),"Saved");

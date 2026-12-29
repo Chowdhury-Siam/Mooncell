@@ -1,4 +1,4 @@
-# Mooncell v0.8.26
+# Mooncell v0.8.28
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,21 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.28 — Windows responsiveness
+
+- Asynchronous content-filter requests keep the WinUI dispatcher responsive while retaining advanced matching and the existing bounded fallback.
+- Reuse profile filter policies and build new profile rules off the UI thread.
+- Capture tab previews without delaying tab/profile selection, retaining the last valid preview when a capture is unavailable.
+- Coalesce webpage title/URL updates, update only changed tab cards, and avoid redundant settings application and saved selections.
+- Preserve existing features, animation behavior, browser engine, and synchronous durable page/session persistence.
+- See [Windows performance notes](docs/WINDOWS_PERFORMANCE.md).
+
+## v0.8.27 — Windows installation folder
+
+- New installations use `%LOCALAPPDATA%\Programs\Mooncell`.
+- Upgrades keep their existing installation location (including custom drives) to prevent duplicate installations.
+- Existing browser data, the installer AppId, and URL association identifiers remain unchanged for compatibility.
 
 ## v0.8.26 — Advanced customization
 

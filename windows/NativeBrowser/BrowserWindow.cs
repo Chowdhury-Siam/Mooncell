@@ -952,29 +952,154 @@ internal sealed class BrowserWindow : Window
         while(!closed){
             var rows=Core.Call("profiles").EnumerateArray().Select(x=>(Id:x.GetProperty("id").GetInt64(),Name:x.GetProperty("name").GetString()!)).ToList();
             long protectedId=rows.Min(x=>x.Id);
-            var panel=Panel();var d=Dialog("Profiles",Scroll(panel));long? selectedId=null;string? operation=null;
+            var panel=Panel();var scroll=Scroll(panel);var d=Dialog("Profiles",scroll);long? selectedId=null;string? operation=null;
+            // Canvas slots stay fixed. The held card has a direct, unanimated
+            // pointer transform; only neighboring cards and the drop animate.
+            const double step=82,cardHeight=74;
+            var canvas=new Canvas{Height=rows.Count*step,HorizontalAlignment=HorizontalAlignment.Stretch};
+            panel.Children.Add(new TextBlock{Text="Your profiles",FontSize=13,Foreground=palette.HighContrast?null:palette.Primary});
+            panel.Children.Add(canvas);
+            var cards=new Dictionary<long,Border>();
+            var transforms=new Dictionary<long,CompositeTransform>();
+            var animations=new Dictionary<long,Storyboard>();
+            var destinations=new Dictionary<long,double>();
+            var scales=new Dictionary<long,Storyboard>();
+            var flyouts=new Dictionary<long,Action>();
+            var order=rows.Select(x=>x.Id).ToList();
+            long? held=null;uint pointerId=0;double grabY=0,startTop=0,startScroll=0,lastY=0;
+            bool finishing=false;
+            var scrollTimer=new Microsoft.UI.Xaml.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(16)};
+            var name=new TextBox{PlaceholderText="New profile name",MaxLength=64};
+            void StopAnimation(long id){
+                destinations.Remove(id);if(!animations.Remove(id,out var old))return;
+                double current=transforms[id].TranslateY;old.Stop();transforms[id].TranslateY=current;
+            }
+            void Slide(long id,double destination,Action? finished=null){
+                if(finished==null&&destinations.TryGetValue(id,out var existing)&&Math.Abs(existing-destination)<.5)return;
+                var transform=transforms[id];StopAnimation(id);
+                if(!MotionEnabled||Math.Abs(transform.TranslateY-destination)<.5){
+                    transform.TranslateY=destination;finished?.Invoke();return;
+                }
+                var board=new Storyboard();
+                var animation=new DoubleAnimation{From=transform.TranslateY,To=destination,Duration=new Duration(TimeSpan.FromMilliseconds(190)),EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut}};
+                Storyboard.SetTarget(animation,transform);Storyboard.SetTargetProperty(animation,nameof(CompositeTransform.TranslateY));
+                board.Children.Add(animation);animations[id]=board;destinations[id]=destination;
+                board.Completed+=(_,_)=>{
+                    if(!animations.TryGetValue(id,out var current)||current!=board)return;
+                    animations.Remove(id);destinations.Remove(id);board.Stop();transform.TranslateY=destination;finished?.Invoke();
+                };
+                board.Begin();
+            }
+            void ScaleCard(long id,double value){
+                var transform=transforms[id];
+                double x=transform.ScaleX,y=transform.ScaleY;
+                if(scales.Remove(id,out var previous))previous.Stop();
+                transform.ScaleX=x;transform.ScaleY=y;
+                if(!MotionEnabled){transform.ScaleX=transform.ScaleY=value;return;}
+                var board=new Storyboard();
+                foreach(var property in new[]{nameof(CompositeTransform.ScaleX),nameof(CompositeTransform.ScaleY)}){
+                    var animation=new DoubleAnimation{From=property==nameof(CompositeTransform.ScaleX)?x:y,To=value,Duration=new Duration(TimeSpan.FromMilliseconds(135)),EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut}};
+                    Storyboard.SetTarget(animation,transform);Storyboard.SetTargetProperty(animation,property);board.Children.Add(animation);
+                }
+                scales[id]=board;
+                board.Completed+=(_,_)=>{if(scales.TryGetValue(id,out var current)&&current==board){scales.Remove(id);board.Stop();transform.ScaleX=transform.ScaleY=value;}};
+                board.Begin();
+            }
+            void RestoreCard(long id){
+                var card=cards[id];
+                Canvas.SetZIndex(card,0);card.BorderThickness=new Thickness(0);
+                if(!palette.HighContrast)card.Background=palette.Container;
+                finishing=false;name.IsEnabled=true;d.IsPrimaryButtonEnabled=true;
+            }
+            void UpdateDrag(){
+                if(!held.HasValue)return;
+                long id=held.Value;var transform=transforms[id];
+                double top=Math.Clamp(startTop+lastY-grabY+scroll.VerticalOffset-startScroll,0,Math.Max(0,(order.Count-1)*step));
+                transform.TranslateY=top;
+                if(ProfileDragOrder.Move(order,id,ProfileDragOrder.Slot(top,step,order.Count))){
+                    for(int j=0;j<order.Count;j++)if(order[j]!=id)Slide(order[j],j*step);
+                }
+            }
+            void Finish(bool commit){
+                if(!held.HasValue)return;
+                long id=held.Value;held=null;finishing=true;scrollTimer.Stop();ScaleCard(id,1);
+                if(commit&&!order.SequenceEqual(rows.Select(x=>x.Id))){
+                    try{
+                        Core.Call("reorder_profiles",("ids",order.ToArray()));
+                        var byId=rows.ToDictionary(x=>x.Id);rows=order.Select(x=>byId[x]).ToList();QueueTabRefresh();
+                    }catch(Exception e){status.Text=e.Message;order=rows.Select(x=>x.Id).ToList();}
+                }else if(!commit)order=rows.Select(x=>x.Id).ToList();
+                for(int j=0;j<order.Count;j++)if(order[j]!=id)Slide(order[j],j*step);
+                foreach(var rebuild in flyouts.Values)rebuild();
+                Slide(id,order.IndexOf(id)*step,()=>RestoreCard(id));
+            }
+            canvas.SizeChanged+=(_,_)=>{foreach(var card in cards.Values)card.Width=canvas.ActualWidth;};
+            scroll.ViewChanged+=(_,_)=>UpdateDrag();
+            scrollTimer.Tick+=(_,_)=>{
+                if(!held.HasValue){scrollTimer.Stop();return;}
+                const double edge=54;
+                double amount=lastY<edge?-8*Math.Clamp((edge-lastY)/edge,0,1):
+                    lastY>scroll.ViewportHeight-edge?8*Math.Clamp((lastY-scroll.ViewportHeight+edge)/edge,0,1):0;
+                if(amount!=0)scroll.ChangeView(null,Math.Clamp(scroll.VerticalOffset+amount,0,scroll.ScrollableHeight),null,true);
+            };
             foreach(var item in rows){
                 var id=item.Id;var index=rows.FindIndex(x=>x.Id==id);
-                void Choose(string action){selectedId=id;operation=action;d.Hide();}
+                void Choose(string action){if(held.HasValue||finishing)return;selectedId=id;operation=action;d.Hide();}
                 MenuFlyout Options(){
-                    var menu=new MenuFlyout();
+                    var menu=new MenuFlyout();int at=rows.FindIndex(x=>x.Id==id);
                     void Item(string label,string action,bool enabled=true){
                         var option=new MenuFlyoutItem{Text=label,IsEnabled=enabled};option.Click+=(_,_)=>Choose(action);menu.Items.Add(option);
                     }
                     Item("Rename","rename");Item("Delete","delete",id!=protectedId);
-                    if(rows.Count>1){menu.Items.Add(new MenuFlyoutSeparator());Item("Move up","up",index>0);Item("Move down","down",index<rows.Count-1);}
+                    if(rows.Count>1){menu.Items.Add(new MenuFlyoutSeparator());Item("Move up","up",at>0);Item("Move down","down",at<rows.Count-1);}
                     return menu;
                 }
-                var row=new Grid{ColumnSpacing=4};row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+                var row=new Grid{ColumnSpacing=4};row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
                 var b=DialogRow("profile",item.Name,id==profile?"Currently active":"Switch profile",()=>Choose("switch"));
-                b.ContextFlyout=Options();row.Children.Add(b);
-                var more=new Button{Content=Glyph("menu"),Flyout=Options(),CornerRadius=new CornerRadius(14),VerticalAlignment=VerticalAlignment.Center};
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more,"Options for "+item.Name);Grid.SetColumn(more,1);row.Children.Add(more);
-                panel.Children.Add(row);
+                ToolTipService.SetToolTip(b,item.Name);
+                if(b.Content is Grid labelsGrid&&labelsGrid.Children[1] is StackPanel labels&&labels.Children[0] is TextBlock title){title.MaxLines=2;title.TextTrimming=TextTrimming.CharacterEllipsis;}
+                row.Children.Add(b);
+                var more=new Button{Content=Glyph("menu"),CornerRadius=new CornerRadius(14),VerticalAlignment=VerticalAlignment.Center};
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more,"Options for "+item.Name);Grid.SetColumn(more,2);row.Children.Add(more);
+                flyouts[id]=()=>{b.ContextFlyout=Options();more.Flyout=Options();};flyouts[id]();
+                var transform=new CompositeTransform{TranslateY=index*step};transforms[id]=transform;
+                var card=new Border{Height=cardHeight,CornerRadius=new CornerRadius(18),Child=row,Padding=new Thickness(3),RenderTransform=transform,RenderTransformOrigin=new Windows.Foundation.Point(.5,.5)};
+                if(!palette.HighContrast){card.Background=palette.Container;card.BorderBrush=palette.Primary;}
+                cards[id]=card;canvas.Children.Add(card);
+                if(rows.Count<=1)continue;
+                var handle=new Border{Width=40,Height=48,Background=new SolidColorBrush(Color.FromArgb(0,0,0,0)),CornerRadius=new CornerRadius(12),VerticalAlignment=VerticalAlignment.Center,
+                    Child=new FontIcon{Glyph="",FontFamily=new FontFamily("Segoe MDL2 Assets"),FontSize=20}};
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(handle,"Drag to reorder "+item.Name);
+                ToolTipService.SetToolTip(handle,"Drag to reorder");Grid.SetColumn(handle,1);row.Children.Add(handle);
+                handle.PointerPressed+=(_,e)=>{
+                    var point=e.GetCurrentPoint(scroll);
+                    if(held.HasValue||finishing||(!point.Properties.IsLeftButtonPressed&&e.Pointer.PointerDeviceType==Microsoft.UI.Input.PointerDeviceType.Mouse))return;
+                    if(e.Pointer.PointerDeviceType==Microsoft.UI.Input.PointerDeviceType.Touch)handle.CancelDirectManipulations();
+                    if(!handle.CapturePointer(e.Pointer))return;
+                    held=id;pointerId=e.Pointer.PointerId;grabY=lastY=point.Position.Y;startScroll=scroll.VerticalOffset;
+                    StopAnimation(id);startTop=transform.TranslateY;
+                    Canvas.SetZIndex(card,10);card.BorderThickness=new Thickness(1);
+                    if(!palette.HighContrast)card.Background=palette.SecondaryContainer;
+                    ScaleCard(id,1.025);
+                    name.IsEnabled=false;d.IsPrimaryButtonEnabled=false;
+                    scrollTimer.Start();e.Handled=true;
+                };
+                handle.PointerMoved+=(_,e)=>{
+                    if(held!=id||e.Pointer.PointerId!=pointerId)return;
+                    lastY=e.GetCurrentPoint(scroll).Position.Y;UpdateDrag();e.Handled=true;
+                };
+                handle.PointerReleased+=(_,e)=>{
+                    if(held!=id||e.Pointer.PointerId!=pointerId)return;
+                    lastY=e.GetCurrentPoint(scroll).Position.Y;UpdateDrag();Finish(true);handle.ReleasePointerCapture(e.Pointer);e.Handled=true;
+                };
+                handle.PointerCanceled+=(_,e)=>{if(held==id&&e.Pointer.PointerId==pointerId)Finish(false);};
+                handle.PointerCaptureLost+=(_,e)=>{if(held==id&&e.Pointer.PointerId==pointerId)Finish(false);};
             }
-            var name=new TextBox{PlaceholderText="New profile name",MaxLength=64};panel.Children.Add(name);
-            d.PrimaryButtonText="Create profile";
+            panel.Children.Add(new TextBlock{Text="Drag the handle to rearrange profiles. Right-click or open the menu for options.",FontSize=12,TextWrapping=TextWrapping.Wrap});
+            panel.Children.Add(name);d.PrimaryButtonText="Create profile";
             var result=await d.ShowAsync();
+            scrollTimer.Stop();held=null;
+            foreach(var id in animations.Keys.ToArray())StopAnimation(id);foreach(var scale in scales.Values.ToArray())scale.Stop();scales.Clear();
             if(result==ContentDialogResult.Primary){await SwitchProfile(Core.Call("create_profile",("name",name.Text)).GetInt64());return;}
             if(!selectedId.HasValue)return;
             long target=selectedId.Value;
@@ -1307,7 +1432,7 @@ internal sealed class BrowserWindow : Window
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.22","Mooncell",()=>{},false));
+                DialogRow("info","Version 0.8.24","Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
             if(selected=="profiles"){await Profiles();return;}

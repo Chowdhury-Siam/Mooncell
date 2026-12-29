@@ -1,6 +1,7 @@
 import json
 import pathlib
 import unittest
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIELDS = json.loads((ROOT / "core/src/customization_schema.json").read_text())
@@ -33,7 +34,8 @@ class CustomizationContract(unittest.TestCase):
             self.assertIn("MooncellCustomization/1", source)
             self.assertIn("customization_save", source)
     def test_same_version(self):
-        for rel in ("core/Cargo.toml", "android/app/build.gradle.kts", "windows/NativeBrowser/NativeBrowser.csproj", "windows/installer/NativeBrowser.iss"):
-            self.assertIn("0.8.26", (ROOT / rel).read_text())
+        version = tomllib.loads((ROOT / "core/Cargo.toml").read_text())["package"]["version"]
+        for rel in ("core/Cargo.lock", "android/app/build.gradle.kts", "windows/NativeBrowser/NativeBrowser.csproj", "windows/installer/NativeBrowser.iss"):
+            self.assertIn(version, (ROOT / rel).read_text())
 if __name__ == "__main__":
     unittest.main()

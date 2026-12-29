@@ -1,6 +1,6 @@
 [package]
 name = "browser_core"
-version = "0.8.22"
+version = "0.8.24"
 edition = "2021"
 
 [lib]

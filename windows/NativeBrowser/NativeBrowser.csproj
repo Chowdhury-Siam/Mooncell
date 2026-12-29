@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>0.8.21</Version>
+    <Version>0.8.22</Version>
     <AssemblyName>Mooncell</AssemblyName>
     <RootNamespace>NativeBrowser</RootNamespace>
     <Product>Mooncell</Product>
@@ -34,6 +34,7 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <None Remove="Assets\Mooncell.ico" />
     <Content Include="Assets\Mooncell.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\android\app\src\main\assets\blocker\element-picker.js" Link="element-picker.js" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="native\browser_core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" TargetPath="browser_core.dll" />
   </ItemGroup>
   <!-- WindowsAppSDK issue #6720: unpackaged PRI generation is not always wired

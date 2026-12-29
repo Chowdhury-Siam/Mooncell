@@ -91,3 +91,36 @@ The verified permanently signed Android APK is mandatory for stable publication.
 ## Build caches and timing measurements
 
 See [CI optimization](CI_OPTIMIZATION.md) for cache behavior, optional encrypted Gradle configuration caching, platform change detection and cold/warm timing comparisons. Main/tag/manual builds retain all release artifacts and verification steps.
+
+## In-app updates (v0.8.25+)
+
+Open Settings → App updates to check the official public
+`Chowdhury-Siam/Mooncell` GitHub repository. The browser requests only the
+latest stable release metadata and, on user action, the official platform
+installer. No updater account, token or background service is needed. The
+installer must have GitHub's SHA-256 asset digest and match the advertised size.
+If the project is published under another owner/repository, the updater
+repository constants in both native implementations must be updated before building.
+
+Android requires the permanent signing key already used for the installed
+application. The updater checks the APK package, signer and strictly increasing
+version code, then opens Android's interactive package installer. On first use,
+Android may require permission to install apps from Mooncell; return to App
+updates after enabling the permission. Debug APKs signed with a different
+certificate cannot install official updates in-place. Do not uninstall just to
+bypass a signature mismatch.
+
+Windows starts the official versioned Inno Setup installer only after its
+download passes digest and size validation and the user selects Install update.
+Windows Setup remains interactive, retains its normal checks and uses the
+existing installation directory for an installed copy. The portable ZIP is not
+an updater. Optional Authenticode signing in CI remains unchanged; Windows
+installer trust ultimately depends on the official release repository and
+Windows security policy.
+
+Regular session data stays in the existing app-data location; private tabs
+are not restored. Close the updater page to cancel a download. Updates are
+checked when the page opens or Check for updates is pressed, never via an
+unrequested background service. Downloaded installers are staged in dedicated
+cache/temporary locations; stale updater downloads are cleaned on subsequent
+downloads. Older published releases are never replaced.

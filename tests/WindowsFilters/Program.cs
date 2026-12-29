@@ -120,3 +120,25 @@ Check(ProfileDragOrder.Slot(-50,82,4)==0&&ProfileDragOrder.Slot(999,82,4)==3,"pr
 Check(ProfileDragOrder.Move(profileOrder,1,3)&&profileOrder.SequenceEqual(new long[]{2,3,4,1}),"profile drag across multiple slots");
 Check(ProfileDragOrder.Move(profileOrder,1,0)&&profileOrder.SequenceEqual(new long[]{1,2,3,4}),"profile drag back to origin");
 Check(!ProfileDragOrder.Move(profileOrder,999,2)&&!ProfileDragOrder.Move(profileOrder,1,-1),"profile drag rejects invalid slots");
+
+var updateDigest = "sha256:" + new string('a', 64);
+string updateJson = JsonSerializer.Serialize(new {
+    tag_name="v0.8.30", draft=false, prerelease=false, body="New release",
+    assets=new[]{new { name="Mooncell-0.8.30-Windows-x64-Setup.exe",
+        browser_download_url="https://github.com/Chowdhury-Siam/Mooncell/releases/download/v0.8.30/Mooncell-0.8.30-Windows-x64-Setup.exe",
+        size=123456L, digest=updateDigest, state="uploaded" }}
+});
+AppUpdates.Release? ParseUpdate(string json, string version="0.8.25"){
+    using var parsed=JsonDocument.Parse(json);
+    return AppUpdates.Parse(parsed.RootElement,version);
+}
+bool RejectUpdate(string json){
+    try{ParseUpdate(json);return false;}catch(InvalidDataException){return true;}
+}
+Check(AppUpdates.Newer("0.10.0","0.9.99"),"numeric update version ordering");
+Check(ParseUpdate(updateJson)?.Version=="0.8.30","official Windows stable installer selected");
+Check(ParseUpdate(updateJson,"0.8.30")==null&&ParseUpdate(updateJson,"0.9.0")==null,"no equal-version update or downgrade");
+Check(RejectUpdate(updateJson.Replace("github.com/Chowdhury-Siam","example.org/Chowdhury-Siam")),"reject external update URL");
+Check(RejectUpdate(updateJson.Replace(updateDigest,"")),"reject undigested update");
+Check(RejectUpdate(updateJson.Replace("\"prerelease\":false","\"prerelease\":true")),"reject prerelease");
+Check(RejectUpdate(updateJson.Replace("Windows-x64-Setup.exe","Windows-x64.zip")),"reject portable ZIP as updater");

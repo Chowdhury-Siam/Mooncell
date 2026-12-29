@@ -1,4 +1,4 @@
-# Mooncell v0.8.22
+# Mooncell v0.8.24
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,17 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.24 — Android build fix
+
+- Restore the scoped Material 3 experimental API opt-in on the browser menu. This fixes the reported Kotlin compiler error for `ModalBottomSheet` and `rememberModalBottomSheetState` without removing the element picker or the new profile drag animations.
+- No SDK, dependency, app-signing or database changes.
+
+## v0.8.23 — Physical profile reordering
+
+- Android: hold a profile's drag handle to lift the entire card. It moves directly with the finger; neighboring cards spring into new positions at midpoint crossings. A raised surface, smooth scaling, elevation and haptic feedback indicate pickup and reorder. Edge scrolling works for long profile lists; release settles the card into its new slot.
+- Windows: drag a dedicated handle with mouse or touch. The held card follows the pointer, scales and moves above neighbors while their positions animate; edge scrolling and drop animation are supported. System reduced-motion settings are respected for desktop animations.
+- No database writes occur during a gesture. The final order is saved on release, a canceled gesture returns to the original order, and existing profile selection, rename/delete menus, keyboard/accessibility move commands, and other browser features are preserved.
 
 ## v0.8.22 — App lock & built-in content protection
 

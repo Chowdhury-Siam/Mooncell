@@ -1,4 +1,4 @@
-# Mooncell v0.8.24
+# Mooncell v0.8.26
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,18 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.26 — Advanced customization
+
+- New profile-aware customization settings, portable presets, configurable layout and toolbar/menu actions.
+- AMOLED and custom color modes, start page controls and tab overview sizing; customization travels in encrypted settings backups.
+- See [customization platform support and limitations](docs/CUSTOMIZATION.md).
+
+## v0.8.25 — In-app updates
+
+- Settings → App updates checks the official latest stable Mooncell GitHub Release on both Android and Windows. Shows installed/available versions, release notes, size and download progress, and starts the native installer after user action.
+- Requires the correct platform asset and HTTPS GitHub URL, verifies its GitHub SHA-256 digest and size, rejects prereleases and downgrades. Android additionally checks package name, version code and current signing certificate. Windows uses the official interactive installer; existing optional Authenticode signing remains unchanged.
+- No automatic installation or startup networking. Closing the update page cancels a transfer. No browser engine, profile, database or signing-key changes.
 
 ## CI build optimization (v0.8.24 unchanged)
 

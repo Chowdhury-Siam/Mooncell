@@ -1,4 +1,4 @@
-# Mooncell v0.8.28
+# Mooncell v0.8.29
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,17 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.29 — Responsive Windows interface and adaptive tabs
+
+- Windows dialogs now use available window dimensions instead of fixed mobile-style content heights. Settings, downloads, backup and other forms share compact rows and bounded scroll areas.
+- Browser menu actions use two columns where space allows; narrower windows fall back to one column.
+- Tab overview keeps search and both filters above a responsive preview grid. New tab is a fixed dialog action, never part of the scrolling cards.
+- Reduced chrome spacing and button sizes; text and tab previews are constrained to their own cells.
+- Tabs automatically shrink as more are opened, and grow again as tabs close or the window widens.
+- Compact, standard and expanded tab styles set the preferred maximum width; a 64 DIP minimum preserves clickability.
+- Removed the visible horizontal scrollbar. At minimum-width overflow, use the mouse wheel or trackpad; selecting a tab automatically reveals it.
+- All tabs and New tab remain fixed outside the scrolling area. Hover tooltips display full titles if shortened. Profile labels, tab titles, close buttons, customization and existing selection animations are retained.
 
 ## v0.8.28 — Windows responsiveness
 

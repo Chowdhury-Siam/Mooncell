@@ -1,4 +1,4 @@
-# Mooncell v0.8.29
+# Mooncell v0.8.30
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,11 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.30 — Windows build fix
+
+- Use strongly typed button rows in the responsive browser menu. This fixes both CS1503 errors in the WinUI Grid.SetRow and Grid.SetColumn calls.
+- Retains all v0.8.29 desktop layout changes.
 
 ## v0.8.29 — Responsive Windows interface and adaptive tabs
 

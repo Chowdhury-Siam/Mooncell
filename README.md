@@ -7,6 +7,12 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
 
+## CI build optimization (v0.8.24 unchanged)
+
+- Persistent target-specific Rust, sccache, Android SDK/Gradle and NuGet caches; exact unsigned native library and Windows publish reuse.
+- Platform-aware build selection outside release refs; all main/tag/manual builds retain complete artifacts, signing, installation/startup tests and immutable releases.
+- Optional cold/warm benchmark in GitHub Actions. See [CI optimization and measurement](docs/CI_OPTIMIZATION.md).
+
 ## v0.8.24 — Android build fix
 
 - Restore the scoped Material 3 experimental API opt-in on the browser menu. This fixes the reported Kotlin compiler error for `ModalBottomSheet` and `rememberModalBottomSheetState` without removing the element picker or the new profile drag animations.

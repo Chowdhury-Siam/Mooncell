@@ -26,6 +26,9 @@ class DesktopLayoutContract(unittest.TestCase):
         self.assertIn("DesktopLayout.Columns(width,2,220,6)",menu)
         self.assertIn("actionGrid.SizeChanged",menu)
         self.assertIn("UiOrder",menu)
+        # WinUI Grid.SetRow and SetColumn require FrameworkElement, not UIElement.
+        self.assertIn("var rows=new List<Button>();",menu)
+        self.assertNotIn("new List<UIElement>()",menu)
 
 if __name__=="__main__":
     unittest.main()

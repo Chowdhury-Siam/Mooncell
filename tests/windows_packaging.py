@@ -26,7 +26,10 @@ ET.parse(ROOT / "windows/NativeBrowser/app.manifest")
 setup = (ROOT / "windows/installer/NativeBrowser.iss").read_text()
 assert f'#define AppVersion "{version}"' in setup
 assert "SetupIconFile=" in setup and "PrepareToInstall" in setup and "MicrosoftEdgeWebview2Setup.exe" in setup
-assert "DefaultDirName={localappdata}\\Programs\\NativeBrowser" in setup
+assert "DefaultDirName={localappdata}\\Programs\\Mooncell" in setup
+assert "UsePreviousAppDir=yes" in setup
+assert "AppId={{65E4C996-32FF-40D0-BC28-57C93A1B7083}" in setup
+assert '"NativeBrowser"' in (ROOT / "windows/NativeBrowser/Core.cs").read_text()
 assert "[UninstallDelete]" not in setup
 workflow = (ROOT / ".github/workflows/build.yml").read_text()
 assert "--self-contained true -p:WindowsAppSDKSelfContained=true" in workflow

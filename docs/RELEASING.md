@@ -87,3 +87,7 @@ Push to `main` or manually run **Build Mooncell** on `main`. Once the core, Andr
 Published releases are never modified or replaced. Further commits with the same version still build artifacts but skip publishing. Increase the application version for the next stable release. A tag pointing at a different commit or a mismatched version is rejected rather than overwritten. Pull requests and other branches cannot publish. The repository must allow its Actions token to create releases and tags.
 
 The verified permanently signed Android APK is mandatory for stable publication. Windows signing remains optional; stable classification does not certify runtime quality.
+
+## Build caches and timing measurements
+
+See [CI optimization](CI_OPTIMIZATION.md) for cache behavior, optional encrypted Gradle configuration caching, platform change detection and cold/warm timing comparisons. Main/tag/manual builds retain all release artifacts and verification steps.

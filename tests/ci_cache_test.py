@@ -59,16 +59,58 @@ class NativeVerification(unittest.TestCase):
 
 
 class PublishIntegrity(unittest.TestCase):
+    # SDK-generated filenames need not have the exact capitalization used
+    # by the PowerShell payload checks on Windows.
+    payload = ("Mooncell.exe", "browser_core.dll", "HOSTFXR.DLL", "coreclr.dll",
+               "Microsoft.UI.Xaml.dll", "mooncell.pri", "Resources.PRI",
+               "vcruntime140.dll", "ASSETS/Mooncell.ico")
+
+    def make_payload(self, root):
+        for name in self.payload:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"unsigned")
+
     def test_manifest(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "missing:"):
                 manifest(root)
-            for name in ("Mooncell.exe", "browser_core.dll", "Mooncell.pri", "resources.pri", "Microsoft.UI.Xaml.dll"):
-                (root / name).write_bytes(b"unsigned")
+            self.make_payload(root)
             before = manifest(root)
+            self.assertIn("mooncell.pri", before)
+            self.assertIn("assets/mooncell.ico", before)
             (root / "Mooncell.exe").write_bytes(b"changed")
             self.assertNotEqual(before, manifest(root))
+
+    def test_missing_or_empty_payload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.make_payload(root)
+            (root / "mooncell.pri").write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "empty: mooncell.pri"):
+                manifest(root)
+            (root / "mooncell.pri").unlink()
+            with self.assertRaisesRegex(ValueError, "missing: mooncell.pri"):
+                manifest(root)
+
+    def test_cache_manifest_write_verify_and_tamper(self):
+        import json
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "publish"
+            root.mkdir()
+            self.make_payload(root)
+            output = Path(folder) / "manifest.json"
+            command = [sys.executable, str(ROOT / "scripts/publish_cache.py")]
+            subprocess.run(command + ["write", str(root), str(output)], check=True)
+            self.assertEqual(json.loads(output.read_text()), manifest(root))
+            # Simulate an equivalent restored spelling.
+            (root / "mooncell.pri").rename(root / "Mooncell.pri")
+            subprocess.run(command + ["verify", str(root), str(output)], check=True)
+            (root / "Mooncell.pri").write_bytes(b"modified")
+            result = subprocess.run(command + ["verify", str(root), str(output)], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
 
 
 class Timing(unittest.TestCase):

@@ -18,7 +18,16 @@ echo "Using installed SDK manager: $sdkmanager"
 # sdkmanager can close its stdin after accepting all licenses. Ignore only
 # the writer's SIGPIPE, not a non-zero exit from sdkmanager itself.
 { yes || true; } | "$sdkmanager" --sdk_root="$sdk_root" --licenses
-"$sdkmanager" --sdk_root="$sdk_root" "platforms;android-37.2" "build-tools;36.0.0" "ndk;28.2.13676358"
+# A restored or image-provided package needs no repeated installation.
+missing=()
+[[ -f "$sdk_root/platforms/android-37.2/android.jar" ]] || missing+=("platforms;android-37.2")
+[[ -x "$sdk_root/build-tools/36.0.0/apksigner" ]] || missing+=("build-tools;36.0.0")
+[[ -x "$sdk_root/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]] || missing+=("ndk;28.2.13676358")
+if (( ${#missing[@]} )); then
+  "$sdkmanager" --sdk_root="$sdk_root" "${missing[@]}"
+else
+  echo "All pinned SDK packages already installed."
+fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk_root" "$sdk_root" >> "$GITHUB_ENV"
 fi

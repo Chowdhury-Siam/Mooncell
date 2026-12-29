@@ -21,6 +21,10 @@ internal sealed partial class BrowserWindow : Window
         public string Group=group;
         public long LastActive=0,BlockedRequests=0;
         public string? PendingUrl;
+        public bool PreviewInFlight;
+        public long LastPreviewTime,PreviewRevision;
+        public string? LastPreviewUrl;
+        public (bool Script,bool Tracking,bool Passwords)? AppliedSettings;
     }
     private readonly Grid root=new();
     private readonly Grid appSurface=new();
@@ -71,8 +75,8 @@ internal sealed partial class BrowserWindow : Window
         if(urls.Length==0)return;
         subscriptionBusy=true;int updated=0;string? failure=null;
         try{
-            foreach(var url in urls)try{var body=await FilterSubscriptions.Download(url);Core.Call(builtin.Contains(url)?"builtin_filter_set":"filter_subscription_set",("profile",p),("url",url),("body",body));updated++;}catch(Exception e){failure=e.Message;}
-            if(!closed&&updated>0){foreach(var owner in policies.Keys.ToArray())if(owner!=profile)ReadFiltersFor(owner);ReadFilters();}
+            foreach(var url in urls)try{var body=await FilterSubscriptions.Download(url);await Task.Run(()=>Core.Call(builtin.Contains(url)?"builtin_filter_set":"filter_subscription_set",("profile",p),("url",url),("body",body)));updated++;}catch(Exception e){failure=e.Message;}
+            if(!closed&&updated>0)await ReloadSubscriptionPolicies();
             if(manual)status.Text=failure??"Updated "+updated+" filter list(s)";
         }finally{subscriptionBusy=false;}
     }
@@ -108,33 +112,70 @@ internal sealed partial class BrowserWindow : Window
     private void ReadFilters(){ReadFiltersFor(profile);filters=policies[profile].Filters;advancedReady=policies[profile].Advanced;}
     private void ReadFiltersFor(long owner){
         var prefs=owner==profile?settings:Core.Call("settings",("profile",owner));
+        InstallPolicy(owner,BuildPolicy(owner,prefs));
+    }
+    private static ProfilePolicy BuildPolicy(long owner,JsonElement prefs){
         bool Get(string key)=>prefs.TryGetProperty(key,out var v)&&v.GetString()=="true";
         var enabled=Get("ad_block");var advanced=enabled&&Get("advanced_block");
         var local=new ContentFilters(Core.Call("filter_get",("profile",owner)));
         var source=advanced?Core.Call("filter_bundle",("profile",owner)).GetString()??"":"";
         var exceptions=(prefs.GetProperty("filter_exceptions").GetString()??"").Split('\n',StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        policies[owner]=new(local,enabled,advanced,Get("https_only"),source,exceptions);
-        if(advanced)BlockingWorker.Configure(owner,source);else BlockingWorker.Clear(owner);
+        return new(local,enabled,advanced,Get("https_only"),source,exceptions);
+    }
+    private void InstallPolicy(long owner,ProfilePolicy policy){
+        policies[owner]=policy;
+        if(owner==profile){filters=policy.Filters;advancedReady=policy.Advanced;}
+        if(policy.Advanced)BlockingWorker.Configure(owner,policy.Source);else BlockingWorker.Clear(owner);
+    }
+    private async Task ReloadSubscriptionPolicies(){
+        // Keep the active policy installed until each replacement is completely built.
+        foreach(var (owner,before) in policies.ToArray()){
+            if(closed)return;
+            var next=await Task.Run(()=>BuildPolicy(owner,Core.Call("settings",("profile",owner))));
+            if(!closed&&policies.TryGetValue(owner,out var current)&&ReferenceEquals(current,before))InstallPolicy(owner,next);
+        }
     }
     private static bool Exempt(ProfilePolicy policy,string address){
         if(!Uri.TryCreate(address,UriKind.Absolute,out var uri)||uri.Scheme is not ("http" or "https"))return false;
         var host=uri.IdnHost.TrimEnd('.');
         return policy.Exceptions.Any(h=>host.Equals(h,StringComparison.OrdinalIgnoreCase)||host.EndsWith("."+h,StringComparison.OrdinalIgnoreCase));
     }
-    private bool BlockRequest(long owner,ProfilePolicy policy,CoreWebView2WebResourceRequestedEventArgs args,Tab t,Uri uri){
-        if(uri.Scheme is not ("http" or "https"))return false;
-        var document=args.ResourceContext==CoreWebView2WebResourceContext.Document;
-        var destination=args.Request.Headers.Contains("Sec-Fetch-Dest")?args.Request.Headers.GetHeader("Sec-Fetch-Dest"):"";
-        var kind=args.ResourceContext.ToString().ToLowerInvariant();
-        if(document&&(destination=="iframe"||destination=="frame")){kind="subdocument";document=false;}
-        var source=document?uri.AbsoluteUri:t.Url;
-        if(Exempt(policy,source))return false;
-        if(kind=="fetch")kind="xmlhttprequest";
-        if(policy.Advanced){
-            var result=BlockingWorker.Check(owner,policy.Source,uri.AbsoluteUri,source,kind,args.Request.Method);
-            if(result.HasValue)return result.Value;
+    // WebView2 request objects belong to the UI apartment. Snapshot them before
+    // the asynchronous worker call, then complete the deferral on the dispatcher.
+    private async Task FilterRequest(long owner,Tab t,WebView2 view,CoreWebView2WebResourceRequestedEventArgs args){
+        if(!policies.TryGetValue(owner,out var policy)){
+            args.Response=environment!.CreateWebResourceResponse(null,204,"No Content","");return;
         }
-        return policy.Filters.Blocks(uri,args.ResourceContext.ToString());
+        if(!policy.BlockAds||!Uri.TryCreate(args.Request.Uri,UriKind.Absolute,out var uri)||uri.Scheme is not ("http" or "https"))return;
+        var context=args.ResourceContext;
+        var document=context==CoreWebView2WebResourceContext.Document;
+        var kind=context.ToString().ToLowerInvariant();
+        if(document){
+            var headers=args.Request.Headers;
+            var destination=headers.Contains("Sec-Fetch-Dest")?headers.GetHeader("Sec-Fetch-Dest"):"";
+            if(destination is "iframe" or "frame"){kind="subdocument";document=false;}
+        }
+        var source=document?uri.AbsoluteUri:t.Url;
+        if(Exempt(policy,source))return;
+        if(kind=="fetch")kind="xmlhttprequest";
+        if(!policy.Advanced){
+            if(policy.Filters.Blocks(uri,context.ToString())){t.BlockedRequests++;args.Response=environment!.CreateWebResourceResponse(null,403,"Blocked by Mooncell","");}
+            return;
+        }
+        var method=args.Request.Method;
+        var deferral=args.GetDeferral();
+        try{
+            // Await, never synchronously wait on the WinUI dispatcher.
+            var decision=await BlockingWorker.CheckAsync(owner,policy.Source,uri.AbsoluteUri,source,kind,method);
+            if(closed||t.View!=view)return;
+            if(!policies.TryGetValue(owner,out var latest)){
+                args.Response=environment!.CreateWebResourceResponse(null,204,"No Content","");return;
+            }
+            if(!latest.BlockAds||Exempt(latest,source))return;
+            // If settings changed during the await, do not apply another policy's result.
+            bool blocked=ReferenceEquals(policy,latest)&&decision.HasValue?decision.Value:latest.Filters.Blocks(uri,context.ToString());
+            if(blocked){t.BlockedRequests++;args.Response=environment!.CreateWebResourceResponse(null,403,"Blocked by Mooncell","");}
+        }finally{deferral.Complete();}
     }
     private async Task ApplyCosmetics(long owner,Uri uri,Func<string,Task<string>> execute){
         if(!policies.TryGetValue(owner,out var policy)||!policy.BlockAds||Exempt(policy,uri.AbsoluteUri)||uri.Scheme is not ("http" or "https"))return;
@@ -185,13 +226,41 @@ internal sealed partial class BrowserWindow : Window
     private readonly string? startupUrl;
     private readonly string? smokeReport;
     private string Setting(string key,string fallback="") => settings.ValueKind==JsonValueKind.Object && settings.TryGetProperty(key,out var v) ? v.GetString()??fallback : fallback;
-    private void ReadSettings(){settings=Core.Call("settings",("profile",profile));blockAds=Setting("ad_block")=="true";ReadCustomization();root.RequestedTheme=(Ui("theme") is "" or "legacy"?Setting("theme","system"):Ui("theme")) switch {"light"=>ElementTheme.Light,"dark" or "amoled"=>ElementTheme.Dark,_=>ElementTheme.Default};RefreshPalette();ReadFilters();}
-    private void SetSetting(string key,string value){Core.Call("set_setting",("profile",profile),("key",key),("value",value));ReadSettings();foreach(var t in tabs)if(t.View?.CoreWebView2 is { } e)ApplySettings(e,t.Private);Evict();}
-    private void ApplySettings(CoreWebView2 e,bool privateMode){
-        e.Settings.IsScriptEnabled=Setting("javascript","true")=="true";
-        e.Profile.PreferredTrackingPreventionLevel=Setting("tracking","true")=="true"?CoreWebView2TrackingPreventionLevel.Strict:CoreWebView2TrackingPreventionLevel.None;
-        e.Profile.IsPasswordAutosaveEnabled=!privateMode&&Setting("passwords")=="true";
-        e.Profile.IsGeneralAutofillEnabled=!privateMode&&Setting("passwords")=="true";
+    private void ReadChromeSettings(){
+        settings=Core.Call("settings",("profile",profile));blockAds=Setting("ad_block")=="true";ReadCustomization();
+        root.RequestedTheme=(Ui("theme") is "" or "legacy"?Setting("theme","system"):Ui("theme")) switch {"light"=>ElementTheme.Light,"dark" or "amoled"=>ElementTheme.Dark,_=>ElementTheme.Default};RefreshPalette();
+    }
+    private void ReadSettings(bool reuseFilters=false){
+        ReadChromeSettings();
+        if(reuseFilters&&policies.TryGetValue(profile,out var retained)){filters=retained.Filters;advancedReady=retained.Advanced;}else ReadFilters();
+    }
+    private async Task ReadSettingsForSwitch(bool reuseFilters){
+        ReadChromeSettings();
+        if(reuseFilters&&policies.TryGetValue(profile,out var retained)){filters=retained.Filters;advancedReady=retained.Advanced;return;}
+        long owner=profile;var prefs=settings;
+        var policy=await Task.Run(()=>BuildPolicy(owner,prefs));
+        if(!closed&&profile==owner)InstallPolicy(owner,policy);
+    }
+    private void SetSetting(string key,string value){
+        if(Setting(key)==value)return;
+        Core.Call("set_setting",("profile",profile),("key",key),("value",value));
+        bool affectsFilters=key is "ad_block" or "advanced_block" or "builtin_filters" or "filter_exceptions" or "https_only";
+        if(key=="theme"||key=="toolbar"){ReadSettings(!affectsFilters);}
+        else{
+            settings=Core.Call("settings",("profile",profile));blockAds=Setting("ad_block")=="true";
+            if(affectsFilters)ReadFilters();
+        }
+        if(key is "javascript" or "tracking" or "passwords")foreach(var t in tabs)if(t.View?.CoreWebView2 is { } e)ApplySettings(e,t);
+        if(key=="tab_limit")Evict();
+    }
+    private void ApplySettings(CoreWebView2 e,Tab tab){
+        var next=(Script:Setting("javascript","true")=="true",Tracking:Setting("tracking","true")=="true",Passwords:!tab.Private&&Setting("passwords")=="true");
+        if(tab.AppliedSettings.HasValue&&tab.AppliedSettings.Value.Equals(next))return;
+        e.Settings.IsScriptEnabled=next.Script;
+        e.Profile.PreferredTrackingPreventionLevel=next.Tracking?CoreWebView2TrackingPreventionLevel.Strict:CoreWebView2TrackingPreventionLevel.None;
+        e.Profile.IsPasswordAutosaveEnabled=next.Passwords;
+        e.Profile.IsGeneralAutofillEnabled=next.Passwords;
+        tab.AppliedSettings=next;
     }
     private static SolidColorBrush Brush(byte r,byte g,byte b)=>new(Color.FromArgb(255,r,g,b));
 
@@ -211,7 +280,7 @@ internal sealed partial class BrowserWindow : Window
         if(startPage.Visibility==Visibility.Visible)RenderStartPage();
         if(goButton!=null){goButton.Background=palette.HighContrast?null:palette.Primary;goButton.Foreground=palette.HighContrast?null:palette.OnPrimary;}
         profileButton.Background=palette.HighContrast?null:palette.SecondaryContainer;profileButton.Foreground=palette.HighContrast?null:palette.OnSecondaryContainer;
-        RefreshTabs();
+        RefreshTabs(true);
     }
     private bool appearanceRefreshQueued, layoutLoaded;
     private void AppearanceChanged(){
@@ -406,11 +475,15 @@ internal sealed partial class BrowserWindow : Window
         if(!active.Private&&UiOn("start_search",true)&&Ui("search_position")=="bottom")page.Children.Add(searchRow);
         var scroll=new ScrollViewer{Content=page,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};Enter(scroll);startPage.Children.Add(scroll);
     }
+    private Tab? renderedStartTab;
     private void UpdateStartPage(){
         var show=active?.Url=="about:blank";
-        startPage.Visibility=show?Visibility.Visible:Visibility.Collapsed;
-        webHost.Visibility=show?Visibility.Collapsed:Visibility.Visible;
-        if(show)RenderStartPage();else startPage.Children.Clear();
+        var visibility=show?Visibility.Visible:Visibility.Collapsed;
+        if(startPage.Visibility!=visibility)startPage.Visibility=visibility;
+        var webVisibility=show?Visibility.Collapsed:Visibility.Visible;
+        if(webHost.Visibility!=webVisibility)webHost.Visibility=webVisibility;
+        if(show){if(renderedStartTab!=active){renderedStartTab=active;RenderStartPage();}}
+        else{renderedStartTab=null;if(startPage.Children.Count>0)startPage.Children.Clear();}
     }
     private async Task ManageShortcuts(){
         if(active?.Private==true)return;
@@ -648,7 +721,7 @@ internal sealed partial class BrowserWindow : Window
     private async Task SwitchProfile(long id,long? target=null) {
         CheckProfileSwitch();
         if(target.HasValue&&!Core.Call("select_tab",("profile",id),("id",target.Value)).GetBoolean())throw new InvalidOperationException("Tab no longer exists.");
-        await CapturePreview();
+        _=CapturePreview();
         CloseExtensionSide();
         var existing=Core.Call("profiles").EnumerateArray().Select(x=>x.GetProperty("id").GetInt64()).ToHashSet();
         if(id!=profile&&tabs.Count>0&&existing.Contains(profile)){
@@ -662,7 +735,7 @@ internal sealed partial class BrowserWindow : Window
         }
         // Keep paused regular engine operations while their profile is parked.
         privateDownloads.Clear();
-        tabs.Clear();active=null;profile=id;ReadSettings();
+        var reuseFilters=id!=profile;tabs.Clear();active=null;profile=id;await ReadSettingsForSwitch(reuseFilters);if(closed)return;
         if(!DirectDownloads.ActiveFor(id))Core.Call("downloads_recover",("profile",id));
         File.WriteAllText(Path.Combine(Core.Data,"profile.txt"),id.ToString());
         profileButton.Content=Core.Call("profiles").EnumerateArray().First(x=>x.GetProperty("id").GetInt64()==id).GetProperty("name").GetString();
@@ -673,12 +746,12 @@ internal sealed partial class BrowserWindow : Window
             t.Group=row.GetProperty("group").GetString()!;t.Pinned=row.GetProperty("pinned").GetBoolean();tabs.Add(t);
         }
         if(cached!=null)foreach(var t in cached.Where(t=>!tabs.Contains(t)))Dispose(t);
-        if(tabs.Count==0)await AddTab(false);else {var chosen=Core.Call("active_tab",("profile",id)).GetInt64();await Select(tabs.FirstOrDefault(t=>t.Id==chosen)??tabs[0]);}
+        if(tabs.Count==0)await AddTab(false);else {var chosen=Core.Call("active_tab",("profile",id)).GetInt64();var selectedTab=tabs.FirstOrDefault(t=>t.Id==chosen)??tabs[0];await Select(selectedTab,selectionRecorded:target==selectedTab.Id);}
     }
     private void Dispose(Tab t) {
         if(t.View is null)return;
         webHost.Children.Remove(t.View);
-        t.View.Close();t.View=null;
+        t.View.Close();t.View=null;t.AppliedSettings=null;
     }
     private Tab AllocateTab(bool privateMode,string url,bool activate=false){
         var id=privateMode?nextPrivate--:Core.Call("new_tab",("profile",profile),("url",url),("activate",activate)).GetInt64();
@@ -705,26 +778,35 @@ internal sealed partial class BrowserWindow : Window
         var tab=Core.Call("new_tab",("profile",choice.Value),("url",initial),("activate",true)).GetInt64();
         await SwitchProfile(choice.Value,tab);
     }
+    private long previewGeneration;
     private string PreviewPath(long p,long id)=>Path.Combine(Core.Data,"tab-previews",p.ToString(),id+".jpg");
-    private string? lastPreviewKey;private long lastPreviewTime;
     private async Task CapturePreview(){
-        var t=active;var engine=t?.View?.CoreWebView2;var p=profile;var url=t?.Url;
-        if(t==null||t.Private||engine==null||t.Url=="about:blank")return;
-        string key=$"{p}:{t.Id}:{url}";long now=Environment.TickCount64;if(key==lastPreviewKey&&now-lastPreviewTime<1400)return;lastPreviewKey=key;lastPreviewTime=now;
+        var t=active;var view=t?.View;var engine=view?.CoreWebView2;var p=profile;var url=t?.Url;
+        if(t==null||t.Private||view==null||engine==null||t.Url=="about:blank"||t.PreviewInFlight)return;
+        long now=Environment.TickCount64;
+        if(t.LastPreviewUrl==url&&now-t.LastPreviewTime<2500)return;
+        t.PreviewInFlight=true;t.LastPreviewUrl=url;t.LastPreviewTime=now;
+        long generation=previewGeneration,revision=t.PreviewRevision;
+        bool StillValid()=>!closed&&generation==previewGeneration&&revision==t.PreviewRevision&&t.View==view&&t.Url==url&&(profile==p&&tabs.Contains(t)||parkedProfiles.TryGetValue(p,out var parked)&&parked.Contains(t));
         try{
             // WinUI WebView2 is projected through WinRT, not the desktop .NET API.
             using var stream=new Windows.Storage.Streams.InMemoryRandomAccessStream();
             await engine.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Jpeg,stream);
-            if(closed||profile!=p||active!=t||t.Url!=url||!tabs.Contains(t)||stream.Size==0||stream.Size>3*1024*1024)return;
+            if(!StillValid()||stream.Size==0||stream.Size>3*1024*1024)return;
             uint size=(uint)stream.Size;
             using var reader=new Windows.Storage.Streams.DataReader(stream.GetInputStreamAt(0));
             if(await reader.LoadAsync(size)!=size)return;
             var bytes=new byte[(int)size];reader.ReadBytes(bytes);
             // The user may have switched profiles while awaiting the stream read.
-            if(closed||profile!=p||active!=t||t.Url!=url||!tabs.Contains(t))return;
-            var path=PreviewPath(p,t.Id);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await File.WriteAllBytesAsync(path,bytes);
+            if(!StillValid())return;
+            var path=PreviewPath(p,t.Id);var temporary=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+            try{
+                await Task.Run(async()=>{Directory.CreateDirectory(Path.GetDirectoryName(path)!);await File.WriteAllBytesAsync(temporary,bytes).ConfigureAwait(false);});
+                // The durable preview is swapped only while this exact page still exists.
+                if(StillValid())File.Move(temporary,path,true);
+            }finally{try{File.Delete(temporary);}catch{}}
         }catch{/* Preview is optional; the durable tab record is independent. */}
+        finally{t.PreviewInFlight=false;}
     }
     private record WorkspaceTab(long Id,long Owner,string Profile,string Url,string Title,bool Private,bool Pinned);
     private List<WorkspaceTab> WorkspaceTabs(){
@@ -750,7 +832,7 @@ internal sealed partial class BrowserWindow : Window
     }
     private void DeletePreview(long p,long id){try{File.Delete(PreviewPath(p,id));}catch{}}
     private async Task TabOverview(){
-        await CapturePreview();
+        _=CapturePreview();
         while(!closed){
             var rows=WorkspaceTabs();
             var panel=Panel();panel.MinWidth=Math.Clamp(root.ActualWidth-96,300,470);var search=new TextBox{PlaceholderText="Find tabs or profiles",CornerRadius=new CornerRadius(18)};panel.Children.Add(search);
@@ -799,7 +881,7 @@ internal sealed partial class BrowserWindow : Window
         }
     }
     private async Task AddTab(bool privateMode,string? url=null) {
-        var home=Setting("homepage");var t=AllocateTab(privateMode,url??(privateMode||home.Length==0?"about:blank":home),true);await Select(t);
+        var home=Setting("homepage");var t=AllocateTab(privateMode,url??(privateMode||home.Length==0?"about:blank":home),true);await Select(t,selectionRecorded:!privateMode);
     }
     private async Task CloseTab(Tab t) {
         if(!t.Private){Core.Call("close_tab",("profile",profile),("id",t.Id));DeletePreview(profile,t.Id);}
@@ -819,6 +901,31 @@ internal sealed partial class BrowserWindow : Window
     private readonly Dictionary<(long,long),StripCard> stripCards=new();
     private Button? stripAdd;
     private bool stripRefreshQueued;
+    private bool pageTabRefreshQueued;
+    private readonly Dictionary<(long,long),Tab> changedPageTabs=new();
+    private void QueuePageTabRefresh(long owner,Tab tab){
+        if(closed)return;
+        changedPageTabs[(owner,tab.Id)]=tab;
+        if(pageTabRefreshQueued)return;
+        pageTabRefreshQueued=true;
+        if(!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>{
+            pageTabRefreshQueued=false;
+            if(closed){changedPageTabs.Clear();return;}
+            foreach(var (key,changedTab) in changedPageTabs){
+                if(!stripCards.TryGetValue(key,out var card))continue;
+                // Ignore stale callbacks from a disposed/replaced tab controller.
+                bool valid=key.Item1==profile?tabs.Contains(changedTab):parkedProfiles.TryGetValue(key.Item1,out var parked)&&parked.Contains(changedTab);
+                if(!valid)continue;
+                var model=card.Model with{Url=changedTab.Url,Title=changedTab.Title};
+                if(model==card.Model)continue;
+                card.Model=model;var title=TabTitle(model);
+                card.TitleLabel.Text=(model.Pinned?"★ ":"")+title;
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card.Open,(card.Selected?"Active tab, ":"Tab, ")+model.Profile+", "+title);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card.Close,"Close "+model.Profile+" — "+title);
+            }
+            changedPageTabs.Clear();
+        })){pageTabRefreshQueued=false;changedPageTabs.Clear();}
+    }
     private void QueueTabRefresh(){
         if(stripRefreshQueued||closed)return;stripRefreshQueued=true;
         if(!DispatcherQueue.TryEnqueue(()=>{stripRefreshQueued=false;if(!closed)RefreshTabs();}))stripRefreshQueued=false;
@@ -837,7 +944,7 @@ internal sealed partial class BrowserWindow : Window
         item=new StripCard{Model=t,Card=card,Open=open,Close=close,ProfileLabel=profileLabel,TitleLabel=titleLabel};
         return item;
     }
-    private void RefreshTabs() {
+    private void RefreshTabs(bool appearanceChanged=false) {
         var selectionChanged=lastAnimatedTab!=active;lastAnimatedTab=active;
         if(stripAdd==null){stripAdd=IconButton("add","New tab",AddTab);tabStrip.Children.Add(stripAdd);}
         if(!startupComplete)return;
@@ -847,28 +954,36 @@ internal sealed partial class BrowserWindow : Window
         int index=1;
         foreach(var t in rows){
             var key=(t.Owner,t.Id);
-            if(!stripCards.TryGetValue(key,out var item)){item=CreateStripCard(t);stripCards[key]=item;}
-            item.Model=t;var title=TabTitle(t);bool selected=t.Owner==profile&&active?.Id==t.Id;
+            bool created=!stripCards.TryGetValue(key,out var item);
+            if(created){item=CreateStripCard(t);stripCards[key]=item;}
+            var card=item!;bool selected=t.Owner==profile&&active?.Id==t.Id;
+            bool animate=selectionChanged&&selected&&MotionEnabled;
+            if(!created&&!appearanceChanged&&card.Model==t&&card.Selected==selected&&!animate){
+                if(index>=tabStrip.Children.Count||!ReferenceEquals(tabStrip.Children[index],card.Card)){
+                    tabStrip.Children.Remove(card.Card);tabStrip.Children.Insert(index,card.Card);
+                }
+                index++;continue;
+            }
+            item=card;item.Model=t;var title=TabTitle(t);
             var identity=ProfileIdentity(t.Owner);item.ProfileLabel.Text=(identity.Icon.Length>0?identity.Icon+" ":"")+t.Profile+(t.Private?" · Private":"");item.TitleLabel.Text=(t.Pinned?"★ ":"")+title;
             item.Card.BorderThickness=new Thickness(selected?1:0);item.Card.CornerRadius=new CornerRadius(UiRadius*.67);((Grid)item.Card.Child).Width=Ui("tab_style") switch{"compact"=>112,"expanded"=>210,_=>156};item.ProfileLabel.Visibility=UiOn("profile_labels")||t.Private?Visibility.Visible:Visibility.Collapsed;item.TitleLabel.Visibility=UiOn("tab_titles")?Visibility.Visible:Visibility.Collapsed;item.ProfileLabel.FontSize=13*UiScale;item.TitleLabel.FontSize=11*UiScale;
             if(!palette.HighContrast){item.Card.Background=selected&&identity.Accent is Color badge?new SolidColorBrush(badge):selected?palette.Selected:palette.Container;item.Card.BorderBrush=palette.Primary;item.Open.Background=item.Card.Background;item.Close.Background=item.Card.Background;item.Open.Foreground=selected&&identity.Accent is Color badgeColor?new SolidColorBrush(Contrast(badgeColor)):selected?palette.OnSelected:palette.OnSurface;item.Close.Foreground=item.Open.Foreground;}
             else{item.Card.ClearValue(Border.BackgroundProperty);item.Card.ClearValue(Border.BorderBrushProperty);item.Open.ClearValue(Control.BackgroundProperty);item.Close.ClearValue(Control.BackgroundProperty);item.Open.ClearValue(Control.ForegroundProperty);item.Close.ClearValue(Control.ForegroundProperty);}
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item.Open,(selected?"Active tab, ":"Tab, ")+t.Profile+", "+title);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item.Close,"Close "+t.Profile+" — "+title);
-            int previous=tabStrip.Children.IndexOf(item.Card);
-            bool animate=selectionChanged&&selected&&MotionEnabled;
+            int previous=index<tabStrip.Children.Count&&ReferenceEquals(tabStrip.Children[index],item.Card)?index:tabStrip.Children.IndexOf(item.Card);
             if(animate)Enter(item.Card);else if(item.Selected&&!selected)item.Card.Transitions=null;
             if(previous!=index||animate){if(previous>=0)tabStrip.Children.RemoveAt(previous);tabStrip.Children.Insert(index,item.Card);}
             item.Selected=selected;index++;
         }
     }
-    private async Task Select(Tab t,bool navigate=true) {
+    private async Task Select(Tab t,bool navigate=true,bool selectionRecorded=false) {
         if(environment==null)throw new InvalidOperationException("Browser runtime not initialized.");
         if(active==t&&t.View?.CoreWebView2!=null)return;
-        if(active!=t)await CapturePreview();
+        if(active!=t)_=CapturePreview();
         foreach(var other in tabs)if(other!=t&&other.View!=null&&other.View.Visibility!=Visibility.Collapsed)other.View.Visibility=Visibility.Collapsed;
-        active=t;progress.Visibility=Visibility.Collapsed;if(t.Private)CloseExtensionSide();t.LastActive=++clock;if(!t.Private)Core.Call("select_tab",("profile",profile),("id",t.Id));Title="Mooncell — "+profileButton.Content+(t.Private?" · Private":"");address.Text=t.Url=="about:blank"?"":t.Url;RefreshTabs();
-        if(t.View!=null){if(t.View.CoreWebView2 is { } retained){ApplySettings(retained,t.Private);}t.View.Visibility=Visibility.Visible;UpdateStartPage();Evict();return;}
+        active=t;progress.Visibility=Visibility.Collapsed;if(t.Private)CloseExtensionSide();t.LastActive=++clock;if(!t.Private&&!selectionRecorded)Core.Call("select_tab",("profile",profile),("id",t.Id));Title="Mooncell — "+profileButton.Content+(t.Private?" · Private":"");address.Text=t.Url=="about:blank"?"":t.Url;RefreshTabs();
+        if(t.View!=null){if(t.View.CoreWebView2 is { } retained){ApplySettings(retained,t);}t.View.Visibility=Visibility.Visible;UpdateStartPage();Evict();return;}
         webHost.Visibility=Visibility.Visible;startPage.Visibility=Visibility.Collapsed;
         var v=new WebView2();t.View=v;webHost.Children.Add(v);
         long owner=profile;
@@ -882,12 +997,11 @@ internal sealed partial class BrowserWindow : Window
             var engine=v.CoreWebView2;
             engine.Settings.AreHostObjectsAllowed=false;
             engine.Settings.IsWebMessageEnabled=false;
-            ApplySettings(engine,t.Private);
+            ApplySettings(engine,t);
             engine.AddWebResourceRequestedFilter("*",CoreWebView2WebResourceContext.All);
-            engine.WebResourceRequested+=(_,args)=>{
-                if(!policies.TryGetValue(owner,out var policy)){args.Response=environment.CreateWebResourceResponse(null,204,"No Content","");return;}
-                if(!policy.BlockAds||!Uri.TryCreate(args.Request.Uri,UriKind.Absolute,out var u))return;
-                if(BlockRequest(owner,policy,args,t,u)){t.BlockedRequests++;args.Response=environment.CreateWebResourceResponse(null,403,"Blocked by Mooncell","");}
+            engine.WebResourceRequested+=async(_,args)=>{
+                try{await FilterRequest(owner,t,v,args);}
+                catch(Exception error){if(!closed&&t.View==v&&!t.Private)StartupDiagnostics.Log("Content filter request",error);}
             };
             engine.DOMContentLoaded+=async(_,_)=>await ApplyCosmetics(owner,engine);
             engine.FrameCreated+=(_,e)=>{
@@ -910,15 +1024,21 @@ internal sealed partial class BrowserWindow : Window
             };
             engine.SourceChanged+=(_,_)=>{
                 if(closed||t.View!=v)return;
-                var next=engine.Source;t.PendingUrl=null;bool changed=next!=t.Url;if(changed){t.Title="";if(!t.Private)DeletePreview(owner,t.Id);}t.Url=next;
-                if(active==t){address.Text=next=="about:blank"?"":next;UpdateStartPage();}
-                Save(t,owner,changed);if(changed&&startupComplete)QueueTabRefresh();
+                var next=engine.Source;bool pending=t.PendingUrl!=null;t.PendingUrl=null;bool changed=next!=t.Url;if(changed){t.PreviewRevision++;t.Title="";if(!t.Private)DeletePreview(owner,t.Id);}t.Url=next;
+                if(active==t&&changed){address.Text=next=="about:blank"?"":next;UpdateStartPage();}
+                if(changed||pending)Save(t,owner,changed);
+                if(changed&&startupComplete)QueuePageTabRefresh(owner,t);
             };
             engine.DocumentTitleChanged+=(_,_)=>{
-                if(closed||t.View!=v||t.Title==engine.DocumentTitle)return;t.Title=engine.DocumentTitle;Save(t,owner,false);if(startupComplete)QueueTabRefresh();
+                if(closed||t.View!=v||t.Title==engine.DocumentTitle)return;t.Title=engine.DocumentTitle;Save(t,owner,false);if(startupComplete)QueuePageTabRefresh(owner,t);
             };
             engine.NavigationStarting+=(_,e)=>{if(!policies.TryGetValue(owner,out var policy)){e.Cancel=true;return;}t.BlockedRequests=0;if(active==t){status.Text="Loading…";progress.Visibility=Visibility.Visible;}if(policy.HttpsOnly&&e.Uri.StartsWith("http://",StringComparison.OrdinalIgnoreCase)){e.Cancel=true;engine.Navigate("https://"+e.Uri[7..]);}};
-            engine.NavigationCompleted+=async(_,e)=>{if(e.IsSuccess&&policies.TryGetValue(owner,out var policy)&&policy.Advanced)await ApplyCosmetics(owner,engine);if(!closed&&t.View==v&&active==t){progress.Visibility=Visibility.Collapsed;status.Text=e.IsSuccess?(t.Url.StartsWith("https://")?"HTTPS connection":t.Url.StartsWith("http://")?"HTTP — not encrypted":"Ready"):"Navigation error: "+e.WebErrorStatus;if(e.IsSuccess)await CapturePreview();}};
+            engine.NavigationCompleted+=async(_,e)=>{
+                if(closed||t.View!=v)return;
+                if(active==t){progress.Visibility=Visibility.Collapsed;status.Text=e.IsSuccess?(t.Url.StartsWith("https://")?"HTTPS connection":t.Url.StartsWith("http://")?"HTTP — not encrypted":"Ready"):"Navigation error: "+e.WebErrorStatus;}
+                if(e.IsSuccess&&policies.TryGetValue(owner,out var policy)&&policy.Advanced)await ApplyCosmetics(owner,engine);
+                if(!closed&&t.View==v&&active==t&&e.IsSuccess)await CapturePreview();
+            };
             if(navigate)engine.Navigate(t.Url);
             if(active==t)UpdateStartPage();
         } catch {Dispose(t);throw;}
@@ -943,7 +1063,7 @@ internal sealed partial class BrowserWindow : Window
         if(active?.View?.CoreWebView2==null)throw new InvalidOperationException("No active page.");
         string url=Core.Call("resolve",("input",input),("profile",profile)).GetString()!;
         if(!active.Private){Core.Call("tab_url_intent",("profile",profile),("id",active.Id),("url",url));active.PendingUrl=url;}
-        if(url!="about:blank"){webHost.Visibility=Visibility.Visible;startPage.Visibility=Visibility.Collapsed;}
+        if(url!="about:blank"){renderedStartTab=null;webHost.Visibility=Visibility.Visible;startPage.Visibility=Visibility.Collapsed;}
         active.View.CoreWebView2.Navigate(url);return Task.CompletedTask;
     }
     private bool MotionEnabled=>UiNum("motion",100)>0&&lastAppearance?.AnimationsEnabled==true&&!palette.HighContrast;
@@ -1558,7 +1678,7 @@ internal sealed partial class BrowserWindow : Window
             var verify=Dialog("Clear profile browsing data?",new TextBlock{Text="Cookies, cache, permissions, passwords and browsing history may be removed.",TextWrapping=TextWrapping.Wrap});verify.PrimaryButtonText="Clear";
             if(await verify.ShowAsync()==ContentDialogResult.Primary){
                 var p=active?.View?.CoreWebView2?.Profile??throw new InvalidOperationException("No active profile");
-                await p.ClearBrowsingDataAsync();try{Directory.Delete(Path.Combine(Core.Data,"tab-previews",profile.ToString()),true);}catch{}Core.Call("clear_history",("profile",profile));status.Text="Browsing data cleared";
+                previewGeneration++;await p.ClearBrowsingDataAsync();try{Directory.Delete(Path.Combine(Core.Data,"tab-previews",profile.ToString()),true);}catch{}Core.Call("clear_history",("profile",profile));status.Text="Browsing data cleared";
             }
         }
     }
@@ -1599,7 +1719,8 @@ internal sealed partial class BrowserWindow : Window
         if(section=="privacy"){
             Toggle("Tracking protection","tracking");Toggle("Content blocking","ad_block");Toggle("Advanced Rust blocker","advanced_block","Required for uBlock and EasyList subscriptions");Toggle("uBlock & EasyList protection","builtin_filters","Automatically refresh upstream lists");Toggle("JavaScript","javascript");Toggle("HTTPS-only navigation","https_only");Toggle("Password saving and autofill","passwords");
             var exceptions=new TextBox{Header="Sites with blocking paused (one lowercase domain per line)",Text=Setting("filter_exceptions"),AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,Height=80};panel.Children.Add(exceptions);setters.Add(()=>SetSetting("filter_exceptions",string.Join("\n",exceptions.Text.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries).Select(x=>x.Trim().ToLowerInvariant()).Where(x=>x.Length>0).Distinct())));
-            var filterText=new TextBox{Header="Custom network and cosmetic filters",Text=Core.Call("filter_source",("profile",profile)).GetString()??"",AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,Height=130};panel.Children.Add(filterText);
+            var originalRules=Core.Call("filter_source",("profile",profile)).GetString()??"";
+            var filterText=new TextBox{Header="Custom network and cosmetic filters",Text=originalRules,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,Height=130};panel.Children.Add(filterText);
             panel.Children.Add(new TextBlock{Text="Hosts, domain rules, paths, supported resource types and CSS selectors. Reload pages after saving.",TextWrapping=TextWrapping.Wrap,Opacity=.75});
             var importRules=new Button{Content="Import filter file…",CornerRadius=new CornerRadius(16)};
             importRules.Click+=async(_,_)=>{
@@ -1612,7 +1733,7 @@ internal sealed partial class BrowserWindow : Window
                 }catch(Exception e){status.Text=e.Message;}
             };panel.Children.Add(importRules);
             panel.Children.Add(DialogRow("sync","Filter subscriptions","",()=>{subscriptions=true;d.Hide();}));
-            setters.Add(()=>{var result=Core.Call("filter_set",("profile",profile),("rules",filterText.Text));ReadFilters();status.Text="Filter rules saved; skipped "+result.GetProperty("skipped").GetInt32()+" unsupported rules";});
+            setters.Add(()=>{if(filterText.Text==originalRules)return;var result=Core.Call("filter_set",("profile",profile),("rules",filterText.Text));ReadFilters();status.Text="Filter rules saved; skipped "+result.GetProperty("skipped").GetInt32()+" unsupported rules";});
         }
         var result=await d.ShowAsync();
         if(subscriptions){await SubscriptionSettings();return;}

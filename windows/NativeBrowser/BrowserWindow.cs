@@ -11,7 +11,7 @@ using System.Text.Json;
 using Windows.UI;
 namespace NativeBrowser;
 
-internal sealed class BrowserWindow : Window
+internal sealed partial class BrowserWindow : Window
 {
     private sealed class Tab(long id,string url,string title,bool privateMode=false,string group="",bool pinned=false) {
         public long Id=id;
@@ -185,7 +185,7 @@ internal sealed class BrowserWindow : Window
     private readonly string? startupUrl;
     private readonly string? smokeReport;
     private string Setting(string key,string fallback="") => settings.ValueKind==JsonValueKind.Object && settings.TryGetProperty(key,out var v) ? v.GetString()??fallback : fallback;
-    private void ReadSettings(){settings=Core.Call("settings",("profile",profile));blockAds=Setting("ad_block")=="true";root.RequestedTheme=Setting("theme","system") switch {"light"=>ElementTheme.Light,"dark"=>ElementTheme.Dark,_=>ElementTheme.Default};RefreshPalette();ReadFilters();}
+    private void ReadSettings(){settings=Core.Call("settings",("profile",profile));blockAds=Setting("ad_block")=="true";ReadCustomization();root.RequestedTheme=(Ui("theme") is "" or "legacy"?Setting("theme","system"):Ui("theme")) switch {"light"=>ElementTheme.Light,"dark" or "amoled"=>ElementTheme.Dark,_=>ElementTheme.Default};RefreshPalette();ReadFilters();}
     private void SetSetting(string key,string value){Core.Call("set_setting",("profile",profile),("key",key),("value",value));ReadSettings();foreach(var t in tabs)if(t.View?.CoreWebView2 is { } e)ApplySettings(e,t.Private);Evict();}
     private void ApplySettings(CoreWebView2 e,bool privateMode){
         e.Settings.IsScriptEnabled=Setting("javascript","true")=="true";
@@ -200,7 +200,7 @@ internal sealed class BrowserWindow : Window
         var theme=root.ActualTheme;
         if(onlyIfChanged&&lastAppearance==snapshot&&lastAppearanceTheme==theme)return;
         lastAppearance=snapshot;lastAppearanceTheme=theme;
-        palette.Update(theme,snapshot);
+        palette.Update(theme,snapshot);ApplyCustomPalette();ApplyChromeSettings();
         root.Background=palette.HighContrast?null:palette.Surface;
         pageFrame.BorderBrush=palette.HighContrast?null:palette.Outline;sideFrame.BorderBrush=palette.HighContrast?null:palette.Outline;sideFrame.Background=palette.HighContrast?null:palette.Container;
         status.Foreground=palette.HighContrast?null:palette.OnSurface;
@@ -233,6 +233,7 @@ internal sealed class BrowserWindow : Window
         root.RowDefinitions.Add(new(){Height=GridLength.Auto});
         root.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
         root.RowDefinitions.Add(new(){Height=GridLength.Auto});
+        root.RowDefinitions.Add(new(){Height=GridLength.Auto});root.RowDefinitions.Add(new(){Height=GridLength.Auto});
         var top=new Grid{Padding=new Thickness(12,10,12,6),ColumnSpacing=8};
         top.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
         top.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
@@ -248,7 +249,7 @@ internal sealed class BrowserWindow : Window
         var extensions=IconButton("extension","Extensions",async()=>{if(active?.Private==true)throw new InvalidOperationException("Open a regular tab first.");await ExtensionLauncher();});Grid.SetColumn(extensions,2);top.Children.Add(extensions);
         var more=IconButton("menu","Browser menu",Menu);Grid.SetColumn(more,3);top.Children.Add(more);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more,"Browser menu");
-        root.Children.Add(top);
+        customizationTop=top;customizationScroller=scroller;root.Children.Add(top);
         var toolbar=new Grid{Padding=new Thickness(12,0,12,10),ColumnSpacing=8};
         toolbar.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         toolbar.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
@@ -286,29 +287,29 @@ internal sealed class BrowserWindow : Window
         address.AddHandler(UIElement.PointerCanceledEvent,new PointerEventHandler((_,_)=>{selectOnFirstRelease=false;}),true);
         address.KeyDown+=async(_,e)=>{if(e.Key==VirtualKey.Enter){e.Handled=true;await Run(()=>Navigate(address.Text));}};
         var go=IconButton("forward","Go",()=>Navigate(address.Text));goButton=go;Grid.SetColumn(go,2);toolbar.Children.Add(go);
-        Grid.SetRow(toolbar,1);root.Children.Add(toolbar);
+        customizationToolbar=toolbar;customizationControls=controls;customizationRefresh=refresh;Grid.SetRow(toolbar,1);root.Children.Add(toolbar);
         browserArea.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
         browserArea.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         browserArea.Children.Add(webHost);browserArea.Children.Add(startPage);Grid.SetColumn(sideFrame,1);browserArea.Children.Add(sideFrame);
         pageFrame.Child=browserArea;Grid.SetRow(pageFrame,2);root.Children.Add(pageFrame);
         root.SizeChanged+=(_,_)=>{if(sideView!=null){sideFrame.Width=Math.Clamp(root.ActualWidth*.35,220,400);if(root.ActualWidth<560)CloseExtensionSide();}};
-        var footer=new StackPanel();footer.Children.Add(progress);footer.Children.Add(status);Grid.SetRow(footer,3);root.Children.Add(footer);
+        var footer=new StackPanel();footer.Children.Add(progress);footer.Children.Add(status);Grid.SetRow(footer,5);root.Children.Add(footer);
         appSurface.Children.Add(root);Content=appSurface;
         root.ActualThemeChanged+=(_,_)=>AppearanceChanged();
         try{appearance.Subscribe(WinRT.Interop.WindowNative.GetWindowHandle(this),AppearanceChanged);}
         catch(Exception e){StartupDiagnostics.Log("Install appearance notifications",e);}
         // Never rebuild the tab UI synchronously from a Window or XAML event.
         Activated+=(_,e)=>{if(e.WindowActivationState!=WindowActivationState.Deactivated)AppearanceChanged();};
-        void Shortcut(VirtualKey key,Func<Task> action,VirtualKeyModifiers modifiers=VirtualKeyModifiers.Control){
+        KeyboardAccelerator Shortcut(VirtualKey key,Func<Task> action,VirtualKeyModifiers modifiers=VirtualKeyModifiers.Control){
             var shortcut=new KeyboardAccelerator{Key=key,Modifiers=modifiers};
-            shortcut.Invoked+=async(_,e)=>{e.Handled=true;await Run(action);};root.KeyboardAccelerators.Add(shortcut);
+            shortcut.Invoked+=async(_,e)=>{e.Handled=true;await Run(action);};root.KeyboardAccelerators.Add(shortcut);return shortcut;
         }
-        Shortcut(VirtualKey.L,()=>{address.Focus(FocusState.Programmatic);address.SelectAll();return Task.CompletedTask;});
-        Shortcut(VirtualKey.T,AddTab);
+        customKeys["key_address"]=Shortcut(VirtualKey.L,()=>{address.Focus(FocusState.Programmatic);address.SelectAll();return Task.CompletedTask;});
+        customKeys["key_tab"]=Shortcut(VirtualKey.T,AddTab);
         Shortcut(VirtualKey.T,TabOverview,VirtualKeyModifiers.Control|VirtualKeyModifiers.Menu);
         Shortcut(VirtualKey.N,()=>AddTab(true),VirtualKeyModifiers.Control|VirtualKeyModifiers.Shift);
-        Shortcut(VirtualKey.W,()=>active==null?Task.CompletedTask:CloseTab(active));
-        Shortcut(VirtualKey.R,()=>{active?.View?.Reload();return Task.CompletedTask;});
+        customKeys["key_close"]=Shortcut(VirtualKey.W,()=>active==null?Task.CompletedTask:CloseTab(active));
+        customKeys["key_reload"]=Shortcut(VirtualKey.R,()=>{active?.View?.Reload();return Task.CompletedTask;});
         Shortcut(VirtualKey.Tab,()=>CycleWorkspaceTab(1));
         Shortcut(VirtualKey.Tab,()=>CycleWorkspaceTab(-1),VirtualKeyModifiers.Control|VirtualKeyModifiers.Shift);
         Shortcut(VirtualKey.E,ExtensionLauncher,VirtualKeyModifiers.Control|VirtualKeyModifiers.Shift);
@@ -345,10 +346,10 @@ internal sealed class BrowserWindow : Window
         var row=new Grid{ColumnSpacing=12};row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         var ico=new Border{Child=Glyph(icon,19),CornerRadius=new CornerRadius(12),Width=38,Height=38};if(!palette.HighContrast){ico.Background=palette.SecondaryContainer;((FontIcon)ico.Child).Foreground=palette.OnSecondaryContainer;}row.Children.Add(ico);
         var labels=new StackPanel{Spacing=3,VerticalAlignment=VerticalAlignment.Center};
-        labels.Children.Add(new TextBlock{Text=title,FontSize=15,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap});
-        if(subtitle.Length>0)labels.Children.Add(new TextBlock{Text=subtitle,FontSize=12,Opacity=.75,TextWrapping=TextWrapping.Wrap});
+        labels.Children.Add(new TextBlock{Text=title,FontSize=15*UiScale,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap});
+        if(subtitle.Length>0)labels.Children.Add(new TextBlock{Text=subtitle,FontSize=12*UiScale,Opacity=.75,TextWrapping=TextWrapping.Wrap});
         Grid.SetColumn(labels,1);row.Children.Add(labels);var arrow=Glyph("arrow",13);Grid.SetColumn(arrow,2);row.Children.Add(arrow);
-        var b=new Button{Content=row,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch,BorderThickness=new Thickness(0),Padding=new Thickness(10,7,10,7),CornerRadius=new CornerRadius(14),IsEnabled=enabled};
+        var b=new Button{Content=row,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch,BorderThickness=new Thickness(0),Padding=new Thickness(10,7,10,7),CornerRadius=new CornerRadius(UiRadius*.58),IsEnabled=enabled};
         if(!palette.HighContrast){b.Background=palette.Container;b.Foreground=palette.OnSurface;}
         b.Click+=(_,_)=>action();Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(b,title);return b;
     }
@@ -360,12 +361,14 @@ internal sealed class BrowserWindow : Window
     }
     private void RenderStartPage(){
         if(active==null)return;
-        startPage.Children.Clear();
+        startPage.Children.Clear();startPage.Background=palette.HighContrast?null:palette.Surface;
+        if(!active.Private&&!palette.HighContrast){if(ParseUiColor(Ui("wall_color")) is Color color)startPage.Background=new SolidColorBrush(color);if(Ui("wallpaper").Length>0){var image=new Image{Stretch=Stretch.UniformToFill};startPage.Children.Add(image);_=SetWallpaper(image,Ui("wallpaper"));startPage.Children.Add(new Border{Background=new SolidColorBrush(Color.FromArgb((byte)(255*(100-UiNum("brightness",100))/100),0,0,0))});}}
+        if(!active.Private&&Ui("start_mode")=="blank")return;
         var page=new StackPanel{Spacing=16,MaxWidth=580,HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(20,36,20,30)};
         var logo=new Border{Width=84,Height=84,CornerRadius=new CornerRadius(30,20,30,20),HorizontalAlignment=HorizontalAlignment.Center,Child=new TextBlock{Text="M",FontSize=48,FontWeight=Microsoft.UI.Text.FontWeights.Bold,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center}};
         if(!palette.HighContrast){logo.Background=palette.Primary;((TextBlock)logo.Child).Foreground=palette.OnPrimary;}else logo.BorderThickness=new Thickness(1);
-        page.Children.Add(logo);
-        page.Children.Add(new TextBlock{Text=active.Private?"Private browsing":"Mooncell",FontSize=34,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,HorizontalAlignment=HorizontalAlignment.Center,TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center});
+        if(active.Private||UiOn("logo"))page.Children.Add(logo);
+        if(active.Private||UiOn("logo"))page.Children.Add(new TextBlock{Text=active.Private?"Private browsing":"Mooncell",FontSize=34,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,HorizontalAlignment=HorizontalAlignment.Center,TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center});
         if(active.Private)page.Children.Add(new TextBlock{Text="Private tabs are not saved after closing the browser.",Opacity=.75,TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center});
         else{
             var name=new Border{CornerRadius=new CornerRadius(18),HorizontalAlignment=HorizontalAlignment.Center,Padding=new Thickness(14,8,14,8),Child=new TextBlock{Text=profileButton.Content?.ToString()??"Personal",FontSize=13,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold}};
@@ -374,8 +377,10 @@ internal sealed class BrowserWindow : Window
         var homeSearch=new TextBox{PlaceholderText="Search or enter an address",CornerRadius=new CornerRadius(22),FontSize=17,MinHeight=48,HorizontalAlignment=HorizontalAlignment.Stretch};
         homeSearch.KeyDown+=async(_,ev)=>{if(ev.Key==VirtualKey.Enter){ev.Handled=true;await Run(()=>Navigate(homeSearch.Text));}};
         var searchRow=new Grid{ColumnSpacing=8};searchRow.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});searchRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto});searchRow.Children.Add(homeSearch);
-        var submit=IconButton("search","Search",()=>Navigate(homeSearch.Text));Grid.SetColumn(submit,1);searchRow.Children.Add(submit);page.Children.Add(searchRow);
-        if(!active.Private){
+        var submit=IconButton("search","Search",()=>Navigate(homeSearch.Text));Grid.SetColumn(submit,1);searchRow.Children.Add(submit);if(active.Private||UiOn("start_search",true)&&Ui("search_position")!="bottom"){if(Ui("search_position")=="top")page.Children.Insert(0,searchRow);else page.Children.Add(searchRow);}
+        if(!active.Private&&UiOn("clock",false))page.Children.Add(new TextBlock{Text=DateTime.Now.ToShortTimeString(),FontSize=30,HorizontalAlignment=HorizontalAlignment.Center});
+        if(!active.Private&&UiOn("date",false))page.Children.Add(new TextBlock{Text=DateTime.Now.ToLongDateString(),HorizontalAlignment=HorizontalAlignment.Center});
+        if(!active.Private&&UiOn("shortcuts")){
             var header=new Grid{ColumnSpacing=10,Margin=new Thickness(0,8,0,0)};header.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});header.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
             header.Children.Add(new TextBlock{Text="Quick sites",FontSize=18,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center});var edit=IconButton("edit","Manage shortcuts",ManageShortcuts);Grid.SetColumn(edit,1);header.Children.Add(edit);page.Children.Add(header);
             var tiles=new List<(string Title,string Mark,Func<Task> Action)>();
@@ -384,11 +389,11 @@ internal sealed class BrowserWindow : Window
                 tiles.Add((title,title[..1].ToUpperInvariant(),()=>Navigate(url)));
             }
             tiles.Add(("Bookmarks","bookmarks",()=>Records("bookmarks")));tiles.Add(("Add site","add",ManageShortcuts));
-            foreach(var group in tiles.Chunk(4)){
-                var row=new Grid{ColumnSpacing=8};for(int i=0;i<4;i++)row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+            int columns=UiNum("shortcut_columns",4);double tileSize=Ui("shortcut_size") switch{"small"=>38,"large"=>68,_=>54};foreach(var group in tiles.Chunk(columns)){
+                var row=new Grid{ColumnSpacing=8};for(int i=0;i<columns;i++)row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
                 for(int i=0;i<group.Length;i++){
                     var entry=group[i];var tile=new StackPanel{Spacing=7,HorizontalAlignment=HorizontalAlignment.Center};
-                    var mark=new Border{Width=54,Height=54,CornerRadius=new CornerRadius(18),HorizontalAlignment=HorizontalAlignment.Center};
+                    var mark=new Border{Width=tileSize,Height=tileSize,CornerRadius=new CornerRadius(UiRadius*.75),HorizontalAlignment=HorizontalAlignment.Center};
                     mark.Child=entry.Mark is "bookmarks" or "add"?Glyph(entry.Mark,24):new TextBlock{Text=entry.Mark,FontSize=25,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
                     if(!palette.HighContrast)mark.Background=palette.SecondaryContainer;tile.Children.Add(mark);tile.Children.Add(new TextBlock{Text=entry.Title,FontSize=12,TextTrimming=TextTrimming.CharacterEllipsis,TextAlignment=TextAlignment.Center,MaxWidth=100});
                     var b=MakeButton("",entry.Action);b.Content=tile;b.HorizontalAlignment=HorizontalAlignment.Stretch;b.HorizontalContentAlignment=HorizontalAlignment.Center;b.Padding=new Thickness(4,10,4,10);b.BorderThickness=new Thickness(0);if(!palette.HighContrast)b.Background=palette.Container;
@@ -397,6 +402,8 @@ internal sealed class BrowserWindow : Window
                 page.Children.Add(row);
             }
         }
+        if(!active.Private&&UiOn("recent",false))foreach(var record in Core.Call("history",("profile",profile)).EnumerateArray().Take(5)){var url=record.GetProperty("url").GetString()!;page.Children.Add(MakeButton(url,()=>Navigate(url)));}
+        if(!active.Private&&UiOn("start_search",true)&&Ui("search_position")=="bottom")page.Children.Add(searchRow);
         var scroll=new ScrollViewer{Content=page,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};Enter(scroll);startPage.Children.Add(scroll);
     }
     private void UpdateStartPage(){
@@ -409,12 +416,13 @@ internal sealed class BrowserWindow : Window
         if(active?.Private==true)return;
         while(!closed){
             var panel=Panel();var title=new TextBox{Header="Name",PlaceholderText="My site"};var url=new TextBox{Header="Website URL",PlaceholderText="https://example.org"};panel.Children.Add(title);panel.Children.Add(url);
-            var d=Dialog("Start page shortcuts",Scroll(panel));d.PrimaryButtonText="Add shortcut";long? remove=null;
+            var d=Dialog("Start page shortcuts",Scroll(panel));d.PrimaryButtonText="Add shortcut";long? remove=null;bool reordered=false;
             foreach(var row in Core.Call("shortcuts",("profile",profile)).EnumerateArray()){
                 var id=row.GetProperty("id").GetInt64();var label=row.GetProperty("title").GetString()!;var address=row.GetProperty("url").GetString()!;
-                panel.Children.Add(DialogRow("delete",label,address,()=>{remove=id;d.Hide();}));
+                panel.Children.Add(DialogRow("delete",label,address,()=>{remove=id;d.Hide();}));var order=new StackPanel{Orientation=Orientation.Horizontal};foreach(var dir in new[]{-1,1}){var b=new Button{Content=dir<0?"Move up":"Move down"};b.Click+=(_,_)=>{Core.Call("shortcut_move",("profile",profile),("id",id),("direction",dir));reordered=true;d.Hide();};order.Children.Add(b);}panel.Children.Add(order);
             }
             var result=await d.ShowAsync();
+            if(reordered){if(startPage.Visibility==Visibility.Visible)RenderStartPage();continue;}
             if(remove.HasValue){Core.Call("shortcut_remove",("profile",profile),("id",remove.Value));if(startPage.Visibility==Visibility.Visible)RenderStartPage();continue;}
             if(result!=ContentDialogResult.Primary)return;
             var destination=url.Text.Trim();if(!destination.Contains("://"))destination="https://"+destination;
@@ -422,7 +430,7 @@ internal sealed class BrowserWindow : Window
         }
     }
     private Button MakeButton(string label,Func<Task> action) {
-        var b=new Button{Content=label,CornerRadius=new CornerRadius(20),Padding=new Thickness(14,9,14,9),MinHeight=38,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold};
+        var b=new Button{Content=label,CornerRadius=new CornerRadius(UiRadius*.83),Padding=new Thickness(14*UiDensity,9*UiDensity,14*UiDensity,9*UiDensity),MinHeight=38,FontSize=14*UiScale,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold};
         b.Click+=async(_,_)=>await Run(action);
         return b;
     }
@@ -749,7 +757,7 @@ internal sealed class BrowserWindow : Window
             var type=new ComboBox{ItemsSource=new[]{"All tabs","Regular","Private"},SelectedIndex=0,HorizontalAlignment=HorizontalAlignment.Stretch};panel.Children.Add(type);
             var filter=new ComboBox{ItemsSource=new[]{"All profiles"}.Concat(rows.Select(t=>t.Profile).Distinct()).ToArray(),SelectedIndex=0,HorizontalAlignment=HorizontalAlignment.Stretch};panel.Children.Add(filter);
             var grid=new Grid{ColumnSpacing=10,RowSpacing=10};if(MotionEnabled)grid.ChildrenTransitions=new TransitionCollection{new AddDeleteThemeTransition()};
-            grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+            int columns=Ui("overview")=="list"?1:Math.Clamp(UiNum("grid_columns",0)==0?2:UiNum("grid_columns",2),1,4);for(int c=0;c<columns;c++)grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});double previewHeight=Ui("preview_size") switch{"small"=>84,"large"=>190,_=>122};
             panel.Children.Add(new ScrollViewer{Content=grid,MaxHeight=430,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
             var d=Dialog("Open tabs · "+rows.Count,panel);
             WorkspaceTab? chosen=null,remove=null;bool create=false;
@@ -759,18 +767,18 @@ internal sealed class BrowserWindow : Window
                 var matches=rows.Where(t=>(type.SelectedIndex==0||(type.SelectedIndex==1&&!t.Private)||(type.SelectedIndex==2&&t.Private))&&(filter.SelectedIndex<=0||t.Profile==filter.SelectedItem?.ToString())&&
                     (string.IsNullOrWhiteSpace(search.Text)||TabTitle(t).Contains(search.Text,StringComparison.OrdinalIgnoreCase)||t.Profile.Contains(search.Text,StringComparison.OrdinalIgnoreCase)||t.Url.Contains(search.Text,StringComparison.OrdinalIgnoreCase))).ToList();
                 for(int i=0;i<matches.Count;i++){
-                    var t=matches[i];if(i%2==0)grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+                    var t=matches[i];if(i%columns==0)grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
                     var card=new StackPanel{Spacing=5};
                     var header=new Grid{ColumnSpacing=3};header.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});header.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
                     var ownerBadge=new Border{CornerRadius=new CornerRadius(10),Padding=new Thickness(7,5,7,5),HorizontalAlignment=HorizontalAlignment.Left,Child=new TextBlock{Text=t.Profile+(t.Private?" · Private":""),FontSize=11,TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center}};
-                    if(!palette.HighContrast)ownerBadge.Background=t.Owner==profile&&t.Id==active?.Id?palette.SecondaryContainer:palette.Surface;header.Children.Add(ownerBadge);
+                    if(!palette.HighContrast)ownerBadge.Background=t.Owner==profile&&t.Id==active?.Id?palette.SecondaryContainer:palette.Surface;if(UiOn("profile_labels")||t.Private)header.Children.Add(ownerBadge);
                     var close=new Button{Content=Glyph("close",14),CornerRadius=new CornerRadius(12),Padding=new Thickness(6,3,6,3)};Grid.SetColumn(close,1);close.Click+=(_,_)=>{remove=t;d.Hide();};header.Children.Add(close);card.Children.Add(header);
-                    var body=new StackPanel{Spacing=5};body.Children.Add(new TextBlock{Text=TabTitle(t),TextTrimming=TextTrimming.CharacterEllipsis,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold});
+                    var body=new StackPanel{Spacing=5};if(UiOn("tab_titles"))body.Children.Add(new TextBlock{Text=TabTitle(t),TextTrimming=TextTrimming.CharacterEllipsis,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold});
                     var path=PreviewPath(t.Owner,t.Id);
                     if(!t.Private&&File.Exists(path)){
-                        try{body.Children.Add(new Border{CornerRadius=new CornerRadius(12),Child=new Image{Source=new BitmapImage(new Uri(path)){DecodePixelWidth=300},Height=122,Stretch=Stretch.UniformToFill}});}catch{}
+                        try{body.Children.Add(new Border{CornerRadius=new CornerRadius(12),Child=new Image{Source=new BitmapImage(new Uri(path)){DecodePixelWidth=300},Height=previewHeight,Stretch=Stretch.UniformToFill}});}catch{}
                     }else{
-                        var empty=new Border{Height=122,CornerRadius=new CornerRadius(12),Child=new StackPanel{VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center,Spacing=8}};
+                        var empty=new Border{Height=previewHeight,CornerRadius=new CornerRadius(12),Child=new StackPanel{VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center,Spacing=8}};
                         if(!palette.HighContrast)empty.Background=palette.Surface;
                         ((StackPanel)empty.Child).Children.Add(Glyph(t.Private?"privacy":t.Url=="about:blank"?"home":"search",26));
                         ((StackPanel)empty.Child).Children.Add(new TextBlock{Text=t.Private?"Private tab":t.Url=="about:blank"?"Start page":"Page",TextAlignment=TextAlignment.Center,FontSize=12});body.Children.Add(empty);
@@ -779,7 +787,7 @@ internal sealed class BrowserWindow : Window
                     var open=new Button{Content=body,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch,Padding=new Thickness(5),MinHeight=100};open.Click+=(_,_)=>{chosen=t;d.Hide();};card.Children.Add(open);
                     var box=new Border{Child=card,CornerRadius=new CornerRadius(20),Padding=new Thickness(8),BorderThickness=new Thickness(t.Owner==profile&&t.Id==active?.Id?2:0)};
                     if(!palette.HighContrast){box.Background=t.Owner==profile&&t.Id==active?.Id?palette.Selected:palette.Container;box.BorderBrush=palette.Primary;}
-                    Grid.SetRow(box,i/2);Grid.SetColumn(box,i%2);grid.Children.Add(box);
+                    Grid.SetRow(box,i/columns);Grid.SetColumn(box,i%columns);grid.Children.Add(box);
                 }
             }
             search.TextChanged+=(_,_)=>Render();filter.SelectionChanged+=(_,_)=>Render();type.SelectionChanged+=(_,_)=>Render();Render();
@@ -841,9 +849,9 @@ internal sealed class BrowserWindow : Window
             var key=(t.Owner,t.Id);
             if(!stripCards.TryGetValue(key,out var item)){item=CreateStripCard(t);stripCards[key]=item;}
             item.Model=t;var title=TabTitle(t);bool selected=t.Owner==profile&&active?.Id==t.Id;
-            item.ProfileLabel.Text=t.Profile+(t.Private?" · Private":"");item.TitleLabel.Text=(t.Pinned?"★ ":"")+title;
-            item.Card.BorderThickness=new Thickness(selected?1:0);
-            if(!palette.HighContrast){item.Card.Background=selected?palette.Selected:palette.Container;item.Card.BorderBrush=palette.Primary;item.Open.Background=item.Card.Background;item.Close.Background=item.Card.Background;item.Open.Foreground=selected?palette.OnSelected:palette.OnSurface;item.Close.Foreground=item.Open.Foreground;}
+            var identity=ProfileIdentity(t.Owner);item.ProfileLabel.Text=(identity.Icon.Length>0?identity.Icon+" ":"")+t.Profile+(t.Private?" · Private":"");item.TitleLabel.Text=(t.Pinned?"★ ":"")+title;
+            item.Card.BorderThickness=new Thickness(selected?1:0);item.Card.CornerRadius=new CornerRadius(UiRadius*.67);((Grid)item.Card.Child).Width=Ui("tab_style") switch{"compact"=>112,"expanded"=>210,_=>156};item.ProfileLabel.Visibility=UiOn("profile_labels")||t.Private?Visibility.Visible:Visibility.Collapsed;item.TitleLabel.Visibility=UiOn("tab_titles")?Visibility.Visible:Visibility.Collapsed;item.ProfileLabel.FontSize=13*UiScale;item.TitleLabel.FontSize=11*UiScale;
+            if(!palette.HighContrast){item.Card.Background=selected&&identity.Accent is Color badge?new SolidColorBrush(badge):selected?palette.Selected:palette.Container;item.Card.BorderBrush=palette.Primary;item.Open.Background=item.Card.Background;item.Close.Background=item.Card.Background;item.Open.Foreground=selected&&identity.Accent is Color badgeColor?new SolidColorBrush(Contrast(badgeColor)):selected?palette.OnSelected:palette.OnSurface;item.Close.Foreground=item.Open.Foreground;}
             else{item.Card.ClearValue(Border.BackgroundProperty);item.Card.ClearValue(Border.BorderBrushProperty);item.Open.ClearValue(Control.BackgroundProperty);item.Close.ClearValue(Control.BackgroundProperty);item.Open.ClearValue(Control.ForegroundProperty);item.Close.ClearValue(Control.ForegroundProperty);}
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item.Open,(selected?"Active tab, ":"Tab, ")+t.Profile+", "+title);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item.Close,"Close "+t.Profile+" — "+title);
@@ -938,7 +946,7 @@ internal sealed class BrowserWindow : Window
         if(url!="about:blank"){webHost.Visibility=Visibility.Visible;startPage.Visibility=Visibility.Collapsed;}
         active.View.CoreWebView2.Navigate(url);return Task.CompletedTask;
     }
-    private bool MotionEnabled=>lastAppearance?.AnimationsEnabled==true&&!palette.HighContrast;
+    private bool MotionEnabled=>UiNum("motion",100)>0&&lastAppearance?.AnimationsEnabled==true&&!palette.HighContrast;
     private void Enter(FrameworkElement element){
         if(MotionEnabled)element.Transitions=new TransitionCollection{new EntranceThemeTransition{FromVerticalOffset=8,FromHorizontalOffset=0,IsStaggeringEnabled=false}};
     }
@@ -1124,31 +1132,41 @@ internal sealed class BrowserWindow : Window
         bool regular=active?.Private!=true,portable=!tabs.Any(t=>t.Private);
         Action Choose(string value)=>()=>{chosen=value;d.Hide();};
         var quick=new Grid{ColumnSpacing=8};
-        var items=new[]{("Bookmarks","bookmarks",regular),("History","history",regular),("Downloads","downloads",true)};
-        for(int i=0;i<items.Length;i++){
-            var item=items[i];quick.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-            var tile=new StackPanel{Spacing=8,HorizontalAlignment=HorizontalAlignment.Center};tile.Children.Add(Glyph(item.Item2,24));tile.Children.Add(new TextBlock{Text=item.Item1,FontSize=12,TextAlignment=TextAlignment.Center});
-            var b=new Button{Content=tile,Height=82,CornerRadius=new CornerRadius(18),HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Center,IsEnabled=item.Item3};if(!palette.HighContrast){b.Background=palette.SecondaryContainer;b.Foreground=palette.OnSecondaryContainer;}b.Click+=(_,_)=>Choose(item.Item1)();Grid.SetColumn(b,i);quick.Children.Add(b);
+        var items=UiOrder("quick_actions","bookmarks,history,downloads");
+        var qWrap=new StackPanel{Spacing=6};
+        foreach(var chunk in items.Chunk(3)){
+            var line=new Grid{ColumnSpacing=6};for(int i=0;i<chunk.Length;i++){
+                var action=chunk[i];var item=CustomAction(action);line.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+                var tile=new StackPanel{Spacing=6,HorizontalAlignment=HorizontalAlignment.Center};tile.Children.Add(Glyph(item.Icon,24));tile.Children.Add(new TextBlock{Text=item.Label,FontSize=12,TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center});
+                var b=new Button{Content=tile,Height=72,CornerRadius=new CornerRadius(UiRadius),HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Center,IsEnabled=regular||action is not ("bookmarks" or "history")};
+                if(!palette.HighContrast){b.Background=palette.SecondaryContainer;b.Foreground=palette.OnSecondaryContainer;}b.Click+=(_,_)=>Choose("quick:"+action)();Grid.SetColumn(b,i);line.Children.Add(b);
+            }qWrap.Children.Add(line);
         }
-        panel.Children.Add(quick);
-        AddSection(panel,"Browsing",
-            DialogRow("add","New tab","",Choose("New tab")),
-            DialogRow("privacy","New private tab","",Choose("New private tab")),
-            DialogRow("bookmarks","Bookmark current page","",Choose("Bookmark current page"),regular&&active?.Url!="about:blank"),
-            DialogRow("edit","Pin / group tab","",Choose("Pin / group tab")));
-        AddSection(panel,"Manage",
-            DialogRow("extension","Extensions","",Choose("Extensions"),regular),
-            DialogRow("settings","Settings","",Choose("Settings")),
-            DialogRow("privacy","Lock now","",Choose("Lock now"),appLockEnabled),
-            DialogRow("privacy","Backup & Restore","All profiles",Choose("Encrypted backup"),portable),
-            DialogRow("sync","Remote backup","",Choose("Remote backup"),portable),
-            DialogRow("privacy","Filter subscriptions","",Choose("Filter subscriptions")),
-            DialogRow("privacy",active!=null&&policies.TryGetValue(profile,out var sitePolicy)&&Exempt(sitePolicy,active.Url)?"Enable blocking on this site":"Pause blocking on this site",active!=null?active.BlockedRequests+" requests blocked":"",Choose("Toggle site blocking"),regular&&blockAds&&active!=null&&Uri.TryCreate(active.Url,UriKind.Absolute,out var siteUri)&&(siteUri.Scheme is "http" or "https")&&siteUri.IdnHost.Contains('.')));
+        panel.Children.Add(qWrap);
+        var rows=new List<UIElement>();
+        foreach(var action in UiOrder("menu_actions","new_tab,private_tab,bookmark,tab_meta,extensions,settings,lock,backup,remote,subscriptions,site_block")){
+            Button? row=action switch{
+                "new_tab"=>DialogRow("add","New tab","",Choose("New tab")),
+                "private_tab"=>DialogRow("privacy","New private tab","",Choose("New private tab")),
+                "bookmark"=>DialogRow("bookmarks","Bookmark current page","",Choose("Bookmark current page"),regular&&active?.Url!="about:blank"),
+                "tab_meta"=>DialogRow("edit","Pin / group tab","",Choose("Pin / group tab")),
+                "extensions"=>DialogRow("extension","Extensions","",Choose("Extensions"),regular),
+                "settings"=>DialogRow("settings","Settings","",Choose("Settings")),
+                "lock"=>DialogRow("privacy","Lock now","",Choose("Lock now"),appLockEnabled),
+                "backup"=>DialogRow("privacy","Backup & Restore","All profiles",Choose("Encrypted backup"),portable),
+                "remote"=>DialogRow("sync","Remote backup","",Choose("Remote backup"),portable),
+                "subscriptions"=>DialogRow("privacy","Filter subscriptions","",Choose("Filter subscriptions")),
+                "site_block"=>DialogRow("privacy",active!=null&&policies.TryGetValue(profile,out var sitePolicy)&&Exempt(sitePolicy,active.Url)?"Enable blocking on this site":"Pause blocking on this site",active!=null?active.BlockedRequests+" requests blocked":"",Choose("Toggle site blocking"),regular&&blockAds&&active!=null&&Uri.TryCreate(active.Url,UriKind.Absolute,out var siteUri)&&(siteUri.Scheme is "http" or "https")&&siteUri.IdnHost.Contains('.')),
+                _=>null
+            };if(row!=null)rows.Add(row);
+        }
+        AddSection(panel,"Actions",rows.ToArray());
         if(regular&&blockAds&&Setting("javascript")=="true"&&active!=null&&Uri.TryCreate(active.Url,UriKind.Absolute,out var pickUri)&&(pickUri.Scheme is "http" or "https")&&pickUri.IdnHost.Contains('.')&&policies.TryGetValue(profile,out var pickPolicy)&&!Exempt(pickPolicy,active.Url)){
             panel.Children.Add(DialogRow("privacy",pickerTab==active&&pickerUrl==active.Url?"Save picked element":"Block an element","",Choose("Pick element")));
             if(pickerTab==active)panel.Children.Add(DialogRow("close","Cancel element picker","",Choose("Cancel picker")));
         }
         await d.ShowAsync();
+        if(chosen.StartsWith("quick:")){await CustomAction(chosen[6..]).Action();return;}
         if(chosen=="Pick element")await PickElement();
         if(chosen=="Cancel picker")await StopPicker();
         if(chosen=="New tab")await RequestNewTab();
@@ -1422,6 +1440,7 @@ internal sealed class BrowserWindow : Window
             AddSection(panel,"General",
                 DialogRow("search","Search engine",SearchName(),Choose("search")),
                 DialogRow("settings","Appearance","Theme and homepage",Choose("appearance")),
+                DialogRow("edit","Customization","Theme, layout, gestures and presets",Choose("customization")),
                 DialogRow("extension","Extensions","Manage this profile's extensions",Choose("extensions"),regular),
                 DialogRow("downloads","Downloads","",Choose("downloads")),
                 DialogRow("info","Performance","Maximum live tabs",Choose("performance")));
@@ -1432,9 +1451,11 @@ internal sealed class BrowserWindow : Window
                 DialogRow("privacy","Backup & Restore","Portable encrypted browser data",Choose("backup"),portable));
             AddSection(panel,"About",
                 DialogRow("settings","Default browser","Windows system settings",Choose("default")),
-                DialogRow("info","Version 0.8.24","Mooncell",()=>{},false));
+                DialogRow("downloads","App updates","Check and install stable releases",Choose("updates")),
+                DialogRow("info","Version "+AppUpdates.CurrentVersion,"Mooncell",()=>{},false));
             await d.ShowAsync();
             if(selected=="")return;
+            if(selected=="customization"){await CustomizationSettings();return;}
             if(selected=="profiles"){await Profiles();return;}
             if(selected=="extensions"){await Extensions();return;}
             if(selected=="downloads"){await Downloads();return;}
@@ -1442,8 +1463,74 @@ internal sealed class BrowserWindow : Window
             if(selected=="data"){await DataSettings();return;}
             if(selected=="backup"){await BackupSettings();return;}
             if(selected=="appLock"){await AppLockSettings();return;}
+            if(selected=="updates"){await UpdateSettings();return;}
             await EditSettings(selected);
         }
+    }
+    private async Task UpdateSettings(){
+        var panel=Panel();
+        var heading=new TextBlock{Text="Mooncell "+AppUpdates.CurrentVersion,FontSize=22,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold};
+        var feedback=new TextBlock{Text="Checking GitHub Releases…",TextWrapping=TextWrapping.Wrap};
+        var details=new TextBlock{TextWrapping=TextWrapping.Wrap,Visibility=Visibility.Collapsed};
+        var notes=new TextBlock{TextWrapping=TextWrapping.Wrap,Visibility=Visibility.Collapsed,MaxWidth=510};
+        var bar=new ProgressBar{Minimum=0,Maximum=100,Visibility=Visibility.Collapsed,Height=5};
+        var check=new Button{Content="Check for updates",CornerRadius=new CornerRadius(18),HorizontalAlignment=HorizontalAlignment.Stretch};
+        var install=new Button{Content="Install update",CornerRadius=new CornerRadius(18),HorizontalAlignment=HorizontalAlignment.Stretch,IsEnabled=false};
+        if(!palette.HighContrast){install.Background=palette.Primary;install.Foreground=palette.OnPrimary;}
+        panel.Children.Add(heading);panel.Children.Add(feedback);panel.Children.Add(bar);panel.Children.Add(check);panel.Children.Add(details);panel.Children.Add(install);
+        panel.Children.Add(new TextBlock{Text="Mooncell closes before setup. Regular tabs and profiles are retained; private tabs are not saved. Select your existing installation location in setup.",TextWrapping=TextWrapping.Wrap,FontSize=12,Opacity=.8});
+        panel.Children.Add(notes);
+        var d=Dialog("App updates",Scroll(panel));d.CloseButtonText="Close";
+        using var cancellation=new CancellationTokenSource();
+        var token=cancellation.Token;
+        AppUpdates.Release? release=null;
+        bool running=false,finished=false,launch=false;
+        async Task Check(){
+            if(running||finished)return;
+            running=true;release=null;check.IsEnabled=false;install.IsEnabled=false;
+            details.Visibility=Visibility.Collapsed;notes.Visibility=Visibility.Collapsed;
+            feedback.Text="Checking GitHub Releases…";bar.IsIndeterminate=true;bar.Visibility=Visibility.Visible;
+            try{
+                release=await AppUpdates.Check(token);
+                if(finished)return;
+                feedback.Text=release==null?"You are up to date.":"A new stable version is available.";
+                if(release is {} available){
+                    details.Text=$"Version {available.Version} · {available.Size/1048576.0:F1} MB · Windows x64";
+                    details.Visibility=Visibility.Visible;
+                    notes.Text=string.IsNullOrWhiteSpace(available.Notes)?"":"Release notes\n"+available.Notes;
+                    notes.Visibility=notes.Text.Length==0?Visibility.Collapsed:Visibility.Visible;
+                }
+            }catch(OperationCanceledException){if(!finished)feedback.Text="Update check timed out or was canceled.";}
+            catch(Exception error){if(!finished)feedback.Text=error.Message;}
+            finally{running=false;if(!finished){bar.Visibility=Visibility.Collapsed;check.IsEnabled=true;install.IsEnabled=release!=null;}}
+        }
+        check.Click+=async(_,_)=>await Check();
+        d.Opened+=async(_,_)=>await Check();
+        install.Click+=async(_,_)=>{
+            var available=release;if(running||finished||available==null)return;
+            running=true;check.IsEnabled=false;install.IsEnabled=false;bar.IsIndeterminate=false;bar.Value=0;bar.Visibility=Visibility.Visible;
+            feedback.Text="Downloading and verifying update…";
+            try{
+                var reporter=new Progress<long>(bytes=>{
+                    if(finished)return;
+                    bar.Value=100.0*bytes/available.Size;
+                    feedback.Text=$"Downloading {bytes/1048576.0:F1} / {available.Size/1048576.0:F1} MB";
+                });
+                var path=await AppUpdates.Download(available,reporter,token);
+                if(finished||closed||appLocked||token.IsCancellationRequested)return;
+                feedback.Text="Verified. Starting Windows Setup…";
+                // The installer is the official versioned release asset, never a
+                // browser-supplied URL. Setup remains interactive.
+                using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path){UseShellExecute=true});
+                if(process==null)throw new InvalidOperationException("Windows Setup did not start.");
+                launch=true;d.Hide();
+            }catch(OperationCanceledException){if(!finished)feedback.Text="Update download timed out or was canceled.";}
+            catch(Exception error){if(!finished)feedback.Text=error.Message;}
+            finally{running=false;if(!finished&&!launch){bar.Visibility=Visibility.Collapsed;check.IsEnabled=true;install.IsEnabled=true;}}
+        };
+        try{await d.ShowAsync();}
+        finally{finished=true;cancellation.Cancel();}
+        if(launch&&!closed)Close();
     }
     private async Task BackupSettings(){
         var panel=Panel();var d=Dialog("Backup & Restore",Scroll(panel));string selected="";
@@ -1489,7 +1576,7 @@ internal sealed class BrowserWindow : Window
         void Toggle(string label,string key,string subtitle=""){
             var row=new Grid{ColumnSpacing=10,Padding=new Thickness(10,8,10,8)};row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
             var text=new StackPanel{Spacing=3,VerticalAlignment=VerticalAlignment.Center};text.Children.Add(new TextBlock{Text=label,FontSize=15,TextWrapping=TextWrapping.Wrap});
-            if(subtitle.Length>0)text.Children.Add(new TextBlock{Text=subtitle,FontSize=12,Opacity=.75,TextWrapping=TextWrapping.Wrap});
+            if(subtitle.Length>0)text.Children.Add(new TextBlock{Text=subtitle,FontSize=12*UiScale,Opacity=.75,TextWrapping=TextWrapping.Wrap});
             row.Children.Add(text);var toggle=new ToggleSwitch{IsOn=Setting(key)=="true",OnContent="",OffContent="",MinWidth=0};Grid.SetColumn(toggle,1);row.Children.Add(toggle);
             var card=new Border{Child=row,CornerRadius=new CornerRadius(16)};if(!palette.HighContrast)card.Background=palette.Container;panel.Children.Add(card);
             setters.Add(()=>SetSetting(key,toggle.IsOn?"true":"false"));

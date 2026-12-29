@@ -13,20 +13,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install required Android SDK packages
-        run: bash scripts/setup-android-sdk.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/android-sdk
+      - uses: ./.github/actions/native-core
         with:
-          targets: x86_64-linux-android
-      - name: Compile shared Rust core for emulator
-        working-directory: core
-        run: |
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-          cargo install cargo-ndk --version 3.5.4 --locked
-          cargo ndk -t x86_64 -p 26 -o "$GITHUB_WORKSPACE/android/app/src/main/jniLibs" build --release --locked
+          target: x86_64-linux-android
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.5.0'
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       - name: Enable KVM access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -38,7 +32,7 @@ jobs:
           arch: x86_64
           target: google_apis
           disable-animations: true
-          script: adb shell settings put secure show_ime_with_hard_keyboard 1 && cd android && gradle --no-daemon -PbrowserAbi=x86_64 :app:connectedDebugAndroidTest && cd .. && python3 tests/android_profile_switch.py
+          script: adb shell settings put secure show_ime_with_hard_keyboard 1 && cd android && gradle -PbrowserAbi=x86_64 :app:connectedDebugAndroidTest && cd .. && python3 tests/android_profile_switch.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -50,17 +44,27 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+      - uses: ./.github/actions/native-core
+        with:
+          target: x86_64-pc-windows-msvc
+      - name: Identify Windows SDK and .NET environment
+        id: win-env
+        shell: pwsh
+        run: |
+          $id = "$env:ImageOS-$env:ImageVersion-$(dotnet --version)"
+          "id=$id" >> $env:GITHUB_OUTPUT
+      - name: Restore NuGet packages
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ~/.nuget/packages
+          key: mooncell-nuget-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.win-env.outputs.id }}-${{ hashFiles('windows/**/*.csproj', 'windows/**/packages.lock.json', '**/NuGet.Config', '**/Directory.Build.*', '**/Directory.Packages.props', '**/global.json') }}
       - name: Build native app
         shell: pwsh
         run: |
-          cargo build --manifest-path core/Cargo.toml --release --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force windows/NativeBrowser/native | Out-Null
-          Copy-Item core/target/x86_64-pc-windows-msvc/release/browser_core.dll windows/NativeBrowser/native/
           dotnet publish windows/NativeBrowser/NativeBrowser.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -o artifacts/windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run browser engine smoke

@@ -6,6 +6,7 @@ fn host(s:&str)->Option<String>{
         s.split('.').any(|p|p.is_empty()||p.len()>63||p.starts_with('-')||p.ends_with('-')||!p.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')) {return None}
     Some(s)
 }
+pub(super) fn valid_exception(s:&str)->bool{host(s).is_some_and(|h|h==s)}
 fn cosmetic(line:&str)->Option<Value>{
     let (scope,selector,allow)=if let Some((s,v))=line.split_once("#@#"){(s,v,true)}
         else if let Some((s,v))=line.split_once("##"){(s,v,false)}else{return None};
@@ -71,17 +72,66 @@ fn compile(input:&str)->Value {
     json!({"blocks":blocks,"allows":allows,"network":network_rules,"cosmetic":cosmetic_rules,"skipped":skipped})
 }
 pub fn get(db:&Connection,p:i64)->Result<Value>{
-    let text=bundle(db,p)?.as_str().unwrap_or("").to_owned();
+    let text=custom_bundle(db,p)?;
     let mut compiled=compile(&text);
     let defaults:Vec<String>=serde_json::from_str(include_str!("../../android/app/src/main/assets/blocker/hosts.json"))?;
     let mut combined:BTreeSet<String>=serde_json::from_value(compiled["blocks"].clone())?;
     combined.extend(defaults);compiled["blocks"]=json!(combined);Ok(compiled)
 }
 pub fn source(db:&Connection,p:i64)->Result<Value>{Ok(json!(db.query_row("SELECT rules FROM filter_lists WHERE profile=?",[p],|r|r.get::<_,String>(0)).optional()?.unwrap_or_default()))}
-pub fn bundle(db:&Connection,p:i64)->Result<Value>{
+fn custom_bundle(db:&Connection,p:i64)->Result<String>{
     let mut text=source(db,p)?.as_str().unwrap_or("").to_owned();
     let mut query=db.prepare("SELECT body FROM filter_subscriptions WHERE profile=? ORDER BY url")?;
     for body in query.query_map([p],|r|r.get::<_,String>(0))?{text.push('\n');text.push_str(&body?);}
+    Ok(text)
+}
+// Upstream list files are downloaded unmodified at runtime; one anonymous cache per device.
+const BUILTIN:&[(&str,&str)]=&[
+    ("EasyList","https://easylist.to/easylist/easylist.txt"),
+    ("EasyPrivacy","https://easylist.to/easylist/easyprivacy.txt"),
+    ("uBlock filters","https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"),
+    ("uBlock privacy","https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt"),
+    ("uBlock badware","https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt"),
+];
+pub fn builtin_status(db:&Connection)->Result<Value>{
+    let mut entries=Vec::new();
+    for (name,url) in BUILTIN{
+        let (updated,bytes)=db.query_row("SELECT updated,length(CAST(body AS BLOB)) FROM builtin_filter_cache WHERE url=?",[url],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional()?.unwrap_or((0,0));
+        entries.push(json!({"name":name,"url":url,"updated":updated,"bytes":bytes}));
+    }
+    Ok(json!(entries))
+}
+pub fn builtin_set(db:&Connection,address:&str,body:&str)->Result<Value>{
+    if !BUILTIN.iter().any(|(_,url)|*url==address){return Err("Unknown built-in list".into())}
+    if body.len()>2*1024*1024||body.trim().starts_with('<')||!body.lines().take(100).any(|line|line.starts_with("! Title:")||line.starts_with("[Adblock")){return Err("Invalid upstream filter list".into())}
+    db.execute("INSERT INTO builtin_filter_cache(url,body,updated) VALUES(?,?,unixepoch()) ON CONFLICT(url) DO UPDATE SET body=excluded.body,updated=excluded.updated",params![address,body])?;
+    Ok(json!(true))
+}
+// Do not interpret uBO preprocessor branches or scriptlet/redirect resource rules as
+// ordinary blocks. Unsupported semantics are omitted instead of breaking sites.
+fn append_builtin_subset(out:&mut String,body:&str){
+    let mut depth=0usize;
+    for raw in body.lines(){
+        let line=raw.trim();
+        if line.starts_with("!#if "){depth+=1;continue}
+        if line.starts_with("!#endif"){depth=depth.saturating_sub(1);continue}
+        if depth>0||line.starts_with('!')||line.starts_with('[')||line.is_empty(){continue}
+        if line.contains("##")||line.contains("#@#"){
+            if cosmetic(line).is_none(){continue}
+        }else if let Some((_,opts))=line.rsplit_once('$'){
+            if opts.split(',').any(|o|!matches!(o.trim_start_matches('~').split('=').next().unwrap_or(""),
+                "script"|"image"|"stylesheet"|"xmlhttprequest"|"xhr"|"font"|"media"|"object"|"ping"|"websocket"|"other"|"document"|"doc"|"subdocument"|"frame"|"third-party"|"3p"|"first-party"|"1p"|"domain"|"match-case"|"important"|"badfilter"|"elemhide"|"generichide"|"specifichide"|"all"|"method"|"from"|"to")){continue}
+        }
+        out.push_str(line);out.push('\n');
+    }
+}
+pub fn bundle(db:&Connection,p:i64)->Result<Value>{
+    let mut text=custom_bundle(db,p)?;
+    if preference(db,p,"builtin_filters")?=="true"{
+        for (_,url) in BUILTIN{
+            if let Some(body)=db.query_row("SELECT body FROM builtin_filter_cache WHERE url=?",[url],|r|r.get::<_,String>(0)).optional()?{text.push('\n');append_builtin_subset(&mut text,&body)}
+        }
+    }
     Ok(json!(text))
 }
 pub fn subscriptions(db:&Connection,p:i64)->Result<Value>{
@@ -99,6 +149,23 @@ pub fn subscription_set(db:&Connection,p:i64,address:&str,body:&str)->Result<Val
     tx.execute("INSERT INTO filter_subscriptions(profile,url,body,updated) VALUES(?,?,?,unixepoch()) ON CONFLICT(profile,url) DO UPDATE SET body=excluded.body,updated=excluded.updated",params![p,address,body])?;
     tx.commit()?;Ok(json!(true))
 }
+pub fn add_cosmetic(db:&Connection,p:i64,domain:&str,selector:&str)->Result<Value>{
+    if !valid_exception(domain)||selector.len()>512||selector.is_empty()||
+        !selector.bytes().all(|b|b.is_ascii_alphanumeric()||b"#_ -:>()".contains(&b)){
+        return Err("Unsupported picked element selector".into())
+    }
+    let line=format!("{domain}##{selector}");
+    if cosmetic(&line).is_none(){return Err("Invalid cosmetic rule".into())}
+    let tx=db.unchecked_transaction()?;
+    let mut text=source(&tx,p)?.as_str().unwrap_or_default().to_owned();
+    if !text.lines().any(|x|x==line){
+        if !text.is_empty(){text.push('\n')}
+        text.push_str(&line);
+        if text.len()>1024*1024{return Err("Filter list exceeds 1 MiB".into())}
+        tx.execute("INSERT INTO filter_lists(profile,rules) VALUES(?,?) ON CONFLICT(profile) DO UPDATE SET rules=excluded.rules",params![p,text])?;
+    }
+    tx.commit()?;Ok(json!(true))
+}
 pub fn set(db:&Connection,p:i64,input:&str)->Result<Value>{
     if input.len()>1024*1024{return Err("Filter list exceeds 1 MiB".into())}
     db.execute("INSERT INTO filter_lists(profile,rules) VALUES(?,?) ON CONFLICT(profile) DO UPDATE SET rules=excluded.rules",params![p,input])?;
@@ -106,6 +173,22 @@ pub fn set(db:&Connection,p:i64,input:&str)->Result<Value>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn curated_cache_and_profile_opt_out(){
+        let db=super::super::open(":memory:").unwrap();
+        db.execute("INSERT INTO profiles(id,name) VALUES(2,'Work')",[]).unwrap();
+        builtin_set(&db,BUILTIN[0].1,"! Title: EasyList\n||ad.example.org^").unwrap();
+        db.execute("INSERT INTO preferences(profile,key,value) VALUES(2,'builtin_filters','false')",[]).unwrap();
+        assert!(bundle(&db,1).unwrap().as_str().unwrap().contains("ad.example.org"));
+        assert!(!bundle(&db,2).unwrap().as_str().unwrap().contains("ad.example.org"));
+        assert!(builtin_set(&db,"https://bad.example/","! Title: fake").is_err());
+        add_cosmetic(&db,1,"example.org","#advert").unwrap();
+        assert!(source(&db,1).unwrap().as_str().unwrap().contains("example.org###advert"));
+        assert_eq!(source(&db,2).unwrap(),"");
+        assert!(add_cosmetic(&db,1,"example.org","x{color:red}").is_err());
+        let mut subset=String::new();
+        append_builtin_subset(&mut subset,"!#if ext_ublock\n||conditional.example^\n!#endif\n||redirect.example^$redirect=noopjs\n||ads.example^$script\nexample.org##.sponsor");
+        assert!(!subset.contains("conditional"));assert!(!subset.contains("redirect"));assert!(subset.contains("ads.example"));
+    }
     #[test]fn subscriptions_are_profile_scoped(){
         let db=super::super::open(":memory:").unwrap();
         db.execute("INSERT INTO profiles(id,name) VALUES(2,'Work')",[]).unwrap();

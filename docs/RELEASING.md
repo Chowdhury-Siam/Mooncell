@@ -124,3 +124,7 @@ checked when the page opens or Check for updates is pressed, never via an
 unrequested background service. Downloaded installers are staged in dedicated
 cache/temporary locations; stale updater downloads are cleaned on subsequent
 downloads. Older published releases are never replaced.
+
+### Installation folder branding (v0.8.27+)
+
+Fresh installations default to `%LOCALAPPDATA%\Programs\Mooncell`. Inno Setup deliberately reuses existing install locations on upgrades, including paths ending in NativeBrowser, to avoid orphaning old installed files or breaking shortcuts. To move an existing installation to a renamed location: export an encrypted backup as a precaution, close Mooncell, uninstall the existing app, and run the new installer, selecting a Mooncell folder (for example `R:\Apps\Mooncell`). The uninstall does not remove the browser's separate profile data directory. Keep the legacy AppId, registry identifiers, and data directory unchanged so existing profiles, default-browser associations, and update identity remain compatible. Never rename the profile-data directory manually.

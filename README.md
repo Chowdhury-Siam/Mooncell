@@ -1,4 +1,4 @@
-# Mooncell v0.8.21
+# Mooncell v0.8.22
 
 Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -6,6 +6,13 @@ Lightweight native browser for Android and Windows. Shared Rust/SQLite core; And
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+
+## v0.8.22 — App lock & built-in content protection
+
+- App lock: 1–20 failed attempts, 1–1,440 minute cooldown, optional doubling after each unsuccessful batch (capped at 24 hours), live countdown and remaining attempts. Correct authentication resets escalation. The lock policy and state survive restart and are device-local, excluded from backup; a local OS user who can alter the database or clock is outside this UI lock's threat model. Existing passwords are preserved.
+- Native shared Rust filtering on both platforms: automatically obtain EasyList, EasyPrivacy, uBlock filters, uBlock privacy and uBlock badware from their upstream URLs, using a device-wide cache of list text only. No browsing URLs or credentials are sent. Profile opt-out, custom lists, per-domain exceptions, page request counts and element picker. Existing explicit disabled preferences are preserved; protection is enabled by default for profiles with no preference.
+- The original uBlock Origin browser extension is **not** bundled. Mooncell uses the already-existing adblock-rust matcher and a supported subset of the upstream lists. Unsupported preprocessor branches, scriptlets, redirect resources, URL rewriting and other unsupported actions are omitted rather than simulated. Cosmetic selector injection is limited to supported CSS; Android applies it after page load and cannot reliably handle every dynamically inserted element or frame. Network interception has browser engine boundaries, and a timed-out filter worker falls back to basic rules. Counts are in-memory per-page requests, not unique ads; private sessions are never added to a persistent log. The first download may fail if an upstream list is unavailable or exceeds the 2 MiB limit; last cached lists remain available.
+- Use Settings → Privacy and security → Content blocking / Advanced Rust blocker / uBlock & EasyList protection. Filter subscriptions shows the cached lists and provides Refresh all. Use the browser menu to pause protection for a site, pick an element or save its CSS filter. Site exceptions and custom filters are profile-specific; the public list cache is recreated after reinstall. No browser engines or download features removed.
 
 ## v0.8.21 — Advanced download details and customization
 

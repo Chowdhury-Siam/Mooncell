@@ -54,6 +54,9 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.ui.draw.blur
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
@@ -145,6 +148,23 @@ class MainActivity : ComponentActivity() {
     private val tabs = mutableStateListOf<Tab>()
     private val profiles = mutableStateListOf<Profile>()
     private var profile by mutableLongStateOf(1L)
+    private var customization by mutableStateOf(JSONObject())
+    private var chromeOptions by mutableStateOf(JSONObject())
+    private var toolbarHidden by mutableStateOf(false)
+    private fun applyCustomization(data:JSONObject){customization=data;chromeOptions=data.getJSONObject("effective");toolbarHidden=false}
+    private fun reloadCustomization(){applyCustomization(NativeCore.call("customization_get","profile" to profile) as JSONObject)}
+    private fun toolbarPosition()=chromeOptions.ui("toolbar_position","legacy").let{if(it=="legacy")settings.optString("toolbar","bottom") else it}
+    private fun toolbarAction(action:String){safe{
+        when(action){
+            "home"->navigate("about:blank");"back"->selected?.session?.takeIf{it.canGoBack()}?.goBack()
+            "forward"->selected?.session?.takeIf{it.canGoForward()}?.goForward();"reload"->refreshSelectedPage()
+            "bookmarks","history","downloads"->if(selected?.privateMode!=true||action=="downloads")openRecords(action)
+            "profiles"->{refreshProfiles();panel="profiles"}
+            "tabs"->{panel="";showOverview()};"menu"->panel="menu"
+            "next_tab"->swipeTab(1);"previous_tab"->swipeTab(-1)
+        }
+    }}
+
     private var selected by mutableStateOf<Tab?>(null)
     private var address by mutableStateOf("")
     private var panel by mutableStateOf("")
@@ -176,7 +196,7 @@ class MainActivity : ComponentActivity() {
         if(backupBusy)return
         clearWorkspacePreview();entry="";backupPassword="";remoteToken="";shortcutTitle="";shortcutUrl=""
         if(settingsContext&&panel!="settings"){
-            panel=when(panel){"filters","subscriptions","logins","appLock"->"settingsPrivacy";"homepage"->"settingsAppearance";"history","bookmarks","shortcuts"->"settingsData";"remote","backup","workspaceBackup"->"settingsBackup";else->"settings"}
+            panel=when(panel){"filters","subscriptions","logins","appLock"->"settingsPrivacy";"homepage"->"settingsAppearance";"history","bookmarks","shortcuts"->"settingsData";"remote","backup","workspaceBackup"->"settingsBackup";"settingsUpdates"->"settings";else->"settings"}
         }else{panel="";settingsContext=false}
     }
     private fun openShortcuts(){reloadShortcuts();shortcutTitle="";shortcutUrl="";panel="shortcuts"}
@@ -637,6 +657,7 @@ class MainActivity : ComponentActivity() {
         tabs.clear();selected=null;profile=id
         loginVault=LoginVault(this,id)
         settings=NativeCore.call("settings","profile" to id) as JSONObject
+        reloadCustomization()
         val rows=NativeCore.list("tabs","profile" to id)
         val previousById=previous.associateBy{it.id}
         val savedById=rows.associateBy{it.getLong("id")}
@@ -672,6 +693,10 @@ class MainActivity : ComponentActivity() {
         val p=tab.owner
         val name=if(tab.privateMode)privateNames.getOrPut(p){getSharedPreferences("webview_profiles",MODE_PRIVATE).edit().putBoolean("private_cleanup_pending",true).commit();"mooncell-private-$p-"+UUID.randomUUID()}else engineName(p)
         val w=WebView(this)
+        w.setOnScrollChangeListener{_,_,y,_,oldY->if(selected?.session===w){
+            val mode=chromeOptions.ui("scroll_hide","off")
+            if(y<=0||mode=="off")toolbarHidden=false else if(kotlin.math.abs(y-oldY)>12)toolbarHidden=mode=="always"||y>oldY
+        }}
         try{WebViewCompat.setProfile(w,name)}catch(e:Exception){w.destroy();providerError="Cannot open isolated WebView profile: "+(e.message?:"unsupported provider");return null}
         tab.session=w;configureView(w,tab);w.setBackgroundColor(engineCoverColor())
         // Do not tell Android to waive renderer importance merely because another tab is visible.
@@ -925,15 +950,24 @@ class MainActivity : ComponentActivity() {
         return if(dark)android.graphics.Color.rgb(20,18,20)else android.graphics.Color.rgb(250,249,250)
     }
     @Composable private fun BrowserTheme(content: @Composable () -> Unit) {
-        val dark=when(settings.optString("theme","system")){"light"->false;"dark"->true;else->isSystemInDarkTheme()}
-        SideEffect {
-            WindowCompat.getInsetsController(window,window.decorView).apply {
-                isAppearanceLightStatusBars=!dark
-                isAppearanceLightNavigationBars=!dark
-            }
+        val ui=chromeOptions
+        val mode=ui.ui("theme","legacy").let{if(it=="legacy")settings.optString("theme","system") else it}
+        val dark=when(mode){"light"->false;"dark","amoled"->true;else->isSystemInDarkTheme()}
+        SideEffect {WindowCompat.getInsetsController(window,window.decorView).apply{isAppearanceLightStatusBars=!dark;isAppearanceLightNavigationBars=!dark}}
+        val base=if(ui.ui("color_mode","dynamic")=="dynamic"&&android.os.Build.VERSION.SDK_INT>=31){if(dark)dynamicDarkColorScheme(this)else dynamicLightColorScheme(this)}else if(dark)darkColorScheme(primary=Color(0xFF91D79B),secondaryContainer=Color(0xFF294A32),background=Color(0xFF111713),surface=Color(0xFF151B17))else lightColorScheme(primary=Color(0xFF256A39))
+        val accent=if(ui.ui("color_mode")=="custom")uiColor(ui.ui("accent"))?:base.primary else base.primary
+        val bg=uiColor(ui.ui("background"))?:if(mode=="amoled")Color.Black else base.background
+        val surface=uiColor(ui.ui("surface"))?:if(mode=="amoled")Color.Black else base.surface
+        val colors=base.copy(primary=accent,onPrimary=uiContrast(accent),background=bg,onBackground=uiContrast(bg),surface=surface,onSurface=uiContrast(surface),surfaceContainer=uiColor(ui.ui("surface"))?:if(mode=="amoled")Color(0xFF101010)else base.surfaceContainer,surfaceContainerHigh=uiColor(ui.ui("surface"))?:if(mode=="amoled")Color(0xFF181818)else base.surfaceContainerHigh)
+        val factor=ui.num("font",100)/100f
+        val t=remember(factor){Typography().let{v->v.copy(
+            headlineLarge=v.headlineLarge.copy(fontSize=v.headlineLarge.fontSize*factor),headlineSmall=v.headlineSmall.copy(fontSize=v.headlineSmall.fontSize*factor),
+            titleLarge=v.titleLarge.copy(fontSize=v.titleLarge.fontSize*factor),titleMedium=v.titleMedium.copy(fontSize=v.titleMedium.fontSize*factor),titleSmall=v.titleSmall.copy(fontSize=v.titleSmall.fontSize*factor),
+            bodyLarge=v.bodyLarge.copy(fontSize=v.bodyLarge.fontSize*factor),bodyMedium=v.bodyMedium.copy(fontSize=v.bodyMedium.fontSize*factor),bodySmall=v.bodySmall.copy(fontSize=v.bodySmall.fontSize*factor),
+            labelLarge=v.labelLarge.copy(fontSize=v.labelLarge.fontSize*factor),labelMedium=v.labelMedium.copy(fontSize=v.labelMedium.fontSize*factor),labelSmall=v.labelSmall.copy(fontSize=v.labelSmall.fontSize*factor))}}
+        CompositionLocalProvider(LocalChromeOptions provides ui){
+            MaterialTheme(colorScheme=colors,typography=t,shapes=Shapes(small=RoundedCornerShape(uiRadius(ui)*.5f),medium=RoundedCornerShape(uiRadius(ui)*.7f),large=RoundedCornerShape(uiRadius(ui)),extraLarge=RoundedCornerShape(uiRadius(ui)*1.3f)),content=content)
         }
-        val colors=if(android.os.Build.VERSION.SDK_INT>=31){if(dark)dynamicDarkColorScheme(this)else dynamicLightColorScheme(this)}else if(dark)darkColorScheme(primary=Color(0xFFB6C9FF),secondaryContainer=Color(0xFF343C58),background=Color(0xFF101116),surface=Color(0xFF191B22))else lightColorScheme()
-        MaterialTheme(colorScheme=colors,shapes=Shapes(small=RoundedCornerShape(12.dp),medium=RoundedCornerShape(16.dp),large=RoundedCornerShape(24.dp),extraLarge=RoundedCornerShape(32.dp)),content=content)
     }
     /** One persistent compact toolbar, with optional search and a profile picker. */
     @Composable private fun TabOverviewToolbar(){
@@ -1042,19 +1076,20 @@ class MainActivity : ComponentActivity() {
                     val name=row.optString("title").ifBlank{if(row.optString("url")=="about:blank")"Start page" else row.optString("url")}
                     val domain=runCatching{Uri.parse(row.optString("url")).host}.getOrNull().orEmpty()
                     val bitmap=rememberPreview(owner,id,row.optString("url"),privateMode)
-                    val shape=RoundedCornerShape(23.dp)
-                    val cardColor by animateColorAsState(if(current)MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,tween(160),label="tab color")
+                    val shape=RoundedCornerShape(uiRadius(chromeOptions))
+                    val identity=customization.optJSONObject("identities")?.optJSONObject(owner.toString());val mark=identity?.optString("icon").orEmpty();val badge=uiColor(identity?.optString("accent").orEmpty())
+                    val cardColor by animateColorAsState(if(current)MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,tween(uiDuration(160,chromeOptions)),label="tab color")
                     Surface(shape=shape,border=if(current||target)androidx.compose.foundation.BorderStroke(2.dp,MaterialTheme.colorScheme.primary)else null,color=cardColor,modifier=modifier.fillMaxWidth().then(if(interactive)Modifier.clickable{safe{selectOverview(row)}}else Modifier.clearAndSetSemantics{})){
                         Column{
                             Row(Modifier.fillMaxWidth().padding(start=10.dp,end=2.dp,top=5.dp),verticalAlignment=Alignment.CenterVertically){
-                                Surface(shape=RoundedCornerShape(11.dp),color=if(current)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,modifier=Modifier.weight(1f,fill=false)){
-                                    Text((if(privateMode)"Private · " else "")+row.optString("profile_name"),style=MaterialTheme.typography.labelSmall,color=if(current)MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(horizontal=7.dp,vertical=5.dp))
+                                if(chromeOptions.on("profile_labels")||privateMode)Surface(shape=RoundedCornerShape(11.dp),color=badge?:if(current)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,modifier=Modifier.weight(1f,fill=false)){
+                                    Text((if(privateMode)"Private · " else "")+(if(mark.isNotBlank())"$mark " else "")+row.optString("profile_name"),style=MaterialTheme.typography.labelSmall,color=if(badge!=null)uiContrast(badge) else if(current)MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(horizontal=7.dp,vertical=5.dp))
                                 }
                                 Spacer(Modifier.weight(1f))
                                 ChromeButton("close","Close tab",{safe{closeOverview(row)}},enabled=interactive,modifier=Modifier.size(36.dp))
                             }
-                            Text((if(row.optBoolean("pinned"))"★ " else "")+name,style=MaterialTheme.typography.titleSmall,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(start=12.dp,end=10.dp,bottom=9.dp))
-                            Box(Modifier.fillMaxWidth().aspectRatio(.88f).padding(start=6.dp,end=6.dp,bottom=6.dp).clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh),contentAlignment=Alignment.Center){
+                            if(chromeOptions.on("tab_titles")||privateMode)Text((if(row.optBoolean("pinned"))"★ " else "")+name,style=MaterialTheme.typography.titleSmall,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(start=12.dp,end=10.dp,bottom=9.dp))
+                            Box(Modifier.fillMaxWidth().aspectRatio(when(chromeOptions.ui("preview_size")){"small"->1.6f;"large"->.65f;else->if(chromeOptions.ui("overview")=="list")2.3f else .88f}).padding(start=6.dp,end=6.dp,bottom=6.dp).clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh),contentAlignment=Alignment.Center){
                                 if(bitmap!=null)Image(bitmap.asImageBitmap(),"Page preview",Modifier.fillMaxSize(),contentScale=ContentScale.Crop)
                                 else Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(10.dp)){
                                     if(row.optString("url")=="about:blank"&&!privateMode)BrowserMark(Modifier.size(54.dp))
@@ -1107,7 +1142,7 @@ class MainActivity : ComponentActivity() {
             TabOverviewToolbar()
             if(rows.isEmpty())Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center){Text("No matching tabs",color=MaterialTheme.colorScheme.onSurfaceVariant)}
             else Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()){
-                LazyVerticalGrid(columns=GridCells.Adaptive(148.dp),state=grid,modifier=Modifier.fillMaxSize().pointerInput(grid){
+                LazyVerticalGrid(columns=if(chromeOptions.ui("overview")=="list")GridCells.Fixed(1)else chromeOptions.num("grid_columns",0).takeIf{it>0}?.let{GridCells.Fixed(it)}?:GridCells.Adaptive(148.dp),state=grid,modifier=Modifier.fillMaxSize().pointerInput(grid){
                     detectDragGesturesAfterLongPress(
                         onDragStart={point->
                             val id=hit(point)
@@ -1115,7 +1150,7 @@ class MainActivity : ComponentActivity() {
                             val row=latestRows.firstOrNull{it.getLong("id")==id}
                             if(item!=null&&row!=null){
                                 dragPoint=point;grabOffset=point-Offset(item.offset.x.toFloat(),item.offset.y.toFloat())
-                                dragSize=item.size;dragging=row;haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                dragSize=item.size;dragging=row;if(chromeOptions.on("haptics"))haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             }
                         },
                         onDrag={change,delta->if(dragging!=null){change.consume();dragPoint+=delta}},
@@ -1162,6 +1197,7 @@ class MainActivity : ComponentActivity() {
         ChromeSection("General"){
             ChromeRow("Search engine",searchLabel(),"search"){openSearchSettings()}
             ChromeRow("Appearance","Theme, homepage and toolbar","settings"){panel="settingsAppearance"}
+            ChromeRow("Customization","Theme, toolbar, tabs, start page and presets","edit"){panel="customization"}
             ChromeRow("Extensions","Compatibility and built-in alternatives","extensions"){panel="extensions"}
             ChromeRow("Downloads",icon="downloads"){safe{openRecords("downloads")}}
             ChromeRow("Performance","Live tab memory limit","info"){panel="settingsPerformance"}
@@ -1171,71 +1207,147 @@ class MainActivity : ComponentActivity() {
             ChromeRow("Personal data","History, bookmarks and shortcuts","profile"){panel="settingsData"}
             ChromeRow("Backup & Restore","Portable encrypted browser data","privacy"){panel="settingsBackup"}
         }
-        ChromeSection("About"){ChromeRow("Browser information",icon="info"){panel="settingsAbout"}}
+        ChromeSection("About"){
+            ChromeRow("App updates","Check and install stable releases","downloads"){panel="settingsUpdates"}
+            ChromeRow("Browser information",icon="info"){panel="settingsAbout"}
+        }
     }
     private fun panelTitle()=when(panel){
-        "chooseProfile"->"Open tab in";"profiles"->"Profiles";"extensions"->"Extensions";"history"->"History";"bookmarks"->"Bookmarks";"settings"->"Settings";"settingsSearch"->"Search engine";"settingsAppearance"->"Appearance";"settingsPrivacy"->"Privacy and security";"appLock"->"App lock";"settingsPerformance"->"Performance";"settingsData"->"Personal data";"settingsBackup"->"Backup & Restore";"workspaceBackup"->"Backup & Restore";"settingsAbout"->"About";"shortcuts"->"Start page shortcuts";"homepage"->"Homepage";"downloads"->"Downloads";"filters"->"Custom blocking rules";"subscriptions"->"Filter subscriptions";"backup"->"Encrypted backup";"remote"->"Remote backup";"logins"->"Saved logins";"tabmeta"->"Tab settings";else->"Browser menu"
+        "chooseProfile"->"Open tab in";"profiles"->"Profiles";"extensions"->"Extensions";"history"->"History";"bookmarks"->"Bookmarks";"settings"->"Settings";"settingsSearch"->"Search engine";"settingsAppearance"->"Appearance";"settingsPrivacy"->"Privacy and security";"appLock"->"App lock";"settingsPerformance"->"Performance";"settingsData"->"Personal data";"settingsBackup"->"Backup & Restore";"workspaceBackup"->"Backup & Restore";"settingsAbout"->"About";"settingsUpdates"->"App updates";"customization"->"Customization";"shortcuts"->"Start page shortcuts";"homepage"->"Homepage";"downloads"->"Downloads";"filters"->"Custom blocking rules";"subscriptions"->"Filter subscriptions";"backup"->"Encrypted backup";"remote"->"Remote backup";"logins"->"Saved logins";"tabmeta"->"Tab settings";else->"Browser menu"
+    }
+
+    @Composable private fun UpdateSettings(){
+        val scope=rememberCoroutineScope()
+        val current=remember{AppUpdates.currentVersion(this@MainActivity)}
+        var release by remember{mutableStateOf<AppUpdates.Release?>(null)}
+        var checking by remember{mutableStateOf(false)}
+        var downloading by remember{mutableStateOf(false)}
+        var message by remember{mutableStateOf("Check for a new stable Mooncell release.")}
+        var transferred by remember{mutableLongStateOf(0L)}
+        suspend fun check(){
+            checking=true;release=null;message="Checking GitHub Releases…"
+            try{
+                release=kotlinx.coroutines.withTimeout(60000){AppUpdates.check(this@MainActivity)}
+                message=if(release==null)"You are up to date." else "A new stable version is available."
+            }catch(e:kotlinx.coroutines.TimeoutCancellationException){message="Update check timed out. Try again."}
+            catch(e:kotlinx.coroutines.CancellationException){throw e}
+            catch(e:Exception){message=e.message?:"Update check failed"}
+            finally{checking=false}
+        }
+        LaunchedEffect(Unit){check()}
+        ChromeSection("Stable channel"){
+            Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                Text("Mooncell $current",style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.SemiBold)
+                Text(message,style=MaterialTheme.typography.bodyMedium)
+                if(checking)LinearProgressIndicator(Modifier.fillMaxWidth())
+                Button(enabled=!checking&&!downloading,onClick={scope.launch{check()}},modifier=Modifier.fillMaxWidth()){
+                    Text("Check for updates")
+                }
+            }
+        }
+        release?.let{available->
+            ChromeSection("Available update"){
+                Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                    Text("Version ${available.version}",style=MaterialTheme.typography.titleLarge)
+                    Text(String.format(java.util.Locale.getDefault(),"%.1f MB · Android ARM64",available.size/1048576.0),style=MaterialTheme.typography.bodyMedium)
+                    if(downloading){
+                        LinearProgressIndicator(progress={ (transferred.toDouble()/available.size).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth())
+                        Text(String.format(java.util.Locale.getDefault(),"%.1f / %.1f MB",transferred/1048576.0,available.size/1048576.0),style=MaterialTheme.typography.labelMedium)
+                    }
+                    Text("Installs over Mooncell and retains regular profiles and tabs. Private tabs are not restored. Android will ask you to confirm installation.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    Button(enabled=!checking&&!downloading,onClick={
+                        if(!packageManager.canRequestPackageInstalls()){
+                            safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:$packageName")))}
+                            message="Allow app installation for Mooncell, then return and tap Install update."
+                        }else scope.launch{
+                            downloading=true;transferred=0;message="Downloading and verifying update…"
+                            try{
+                                val file=kotlinx.coroutines.withTimeout(15*60*1000L){AppUpdates.download(this@MainActivity,available){transferred=it}}
+                                if(!appLocked){message="Verified. Confirm in the Android installer.";AppUpdates.install(this@MainActivity,file)}
+                            }catch(e:kotlinx.coroutines.TimeoutCancellationException){message="Update download timed out. Try again."}
+                            catch(e:kotlinx.coroutines.CancellationException){throw e}
+                            catch(e:Exception){message=e.message?:"Update failed"}
+                            finally{downloading=false}
+                        }
+                    },modifier=Modifier.fillMaxWidth()){Text(if(downloading)"Downloading…" else "Install update")}
+                    Text("Leaving this page cancels an active download.",style=MaterialTheme.typography.labelSmall)
+                }
+            }
+            if(available.notes.isNotBlank())ChromeSection("Release notes"){
+                Text(available.notes,modifier=Modifier.padding(16.dp),style=MaterialTheme.typography.bodyMedium)
+            }
+        }
     }
 
     @Composable private fun StartPage(){
-        val privateMode=selected?.privateMode==true
-        Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface){
-            // Measure the usable page area AFTER the browser's IME and system
-            // inset padding. Compact the branding instead of panning content.
+        val ui=chromeOptions;val privateMode=selected?.privateMode==true
+        val wallpaper by produceState<Bitmap?>(null,ui.ui("wallpaper"),privateMode){value=if(privateMode)null else withContext(Dispatchers.IO){decodeWallpaper(ui.ui("wallpaper"))}}
+        val pageColor=if(privateMode)MaterialTheme.colorScheme.surface else uiColor(ui.ui("wall_color"))?:MaterialTheme.colorScheme.surface
+        var search by remember(selected?.id){mutableStateOf("")}
+        val recent by produceState<List<JSONObject>>(emptyList(),profile,ui.on("recent",false),privateMode){
+            value=if(!privateMode&&ui.on("recent",false))withContext(Dispatchers.IO){runCatching{NativeCore.list("history","profile" to profile).take(5)}.getOrDefault(emptyList())}else emptyList()
+        }
+        var time by remember{mutableLongStateOf(System.currentTimeMillis())}
+        LaunchedEffect(ui.on("clock",false),ui.on("date",false)){if(!privateMode&&(ui.on("clock",false)||ui.on("date",false)))while(true){time=System.currentTimeMillis();delay(60000)}}
+        @Composable fun SearchBox(){
+            OutlinedTextField(search,{search=it},label={Text("Search or type URL")},singleLine=true,shape=RoundedCornerShape(uiRadius(ui)),modifier=Modifier.fillMaxWidth(),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Go),keyboardActions=KeyboardActions(onGo={if(search.isNotBlank())navigate(search)}),trailingIcon={ChromeButton("search","Search",{if(search.isNotBlank())navigate(search)})},colors=OutlinedTextFieldDefaults.colors(unfocusedContainerColor=MaterialTheme.colorScheme.surface,focusedContainerColor=MaterialTheme.colorScheme.surface))
+        }
+        Surface(Modifier.fillMaxSize(),color=pageColor){
             BoxWithConstraints(Modifier.fillMaxSize()){
+                wallpaper?.let{image->Image(image.asImageBitmap(),null,Modifier.fillMaxSize().blur(ui.num("blur",0).dp),contentScale=ContentScale.Crop);Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha=(1-ui.num("brightness",100)/100f).coerceIn(0f,1f))))}
                 val compact=maxHeight<340.dp
-                val scroll=rememberScrollState()
-                Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal=24.dp).mooncellEnter(selected?.id),horizontalAlignment=Alignment.CenterHorizontally){
-                    if(compact){
-                        Spacer(Modifier.height(12.dp))
-                        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                            BrowserMark(Modifier.size(44.dp))
-                            Text(if(privateMode)"Private browsing" else "Mooncell",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
+                if(privateMode||ui.ui("start_mode")!="blank")Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=24.dp).mooncellEnter(selected?.id),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
+                    Spacer(Modifier.height(if(compact)8.dp else 32.dp))
+                    if(!privateMode&&ui.on("start_search",true)&&ui.ui("search_position")=="top")SearchBox()
+                    if(privateMode||ui.on("logo")){BrowserMark(Modifier.size(if(compact)48.dp else 76.dp));Text(if(privateMode)"Private browsing" else "Mooncell",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold,color=uiContrast(pageColor))}
+                    if(privateMode)Text("Private tabs aren’t saved when you close the browser.",style=MaterialTheme.typography.bodyMedium)
+                    else{
+                        if(ui.on("clock",false))Text(java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(time)),style=MaterialTheme.typography.headlineLarge,color=uiContrast(pageColor))
+                        if(ui.on("date",false))Text(java.text.DateFormat.getDateInstance(java.text.DateFormat.FULL).format(java.util.Date(time)),color=uiContrast(pageColor))
+                        if(ui.on("start_search",true)&&ui.ui("search_position","center")=="center")SearchBox()
+                        if(ui.on("shortcuts")){
+                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text("Quick sites",style=MaterialTheme.typography.titleMedium,color=uiContrast(pageColor));ChromeButton("edit","Manage shortcuts",{safe{openShortcuts()}})}
+                            val items=shortcuts.map{Triple(it.getString("title"),it.getString("title").take(1),it.getString("url"))}+listOf(Triple("Bookmarks","bookmarks",""),Triple("Add site","+",""))
+                            val columns=ui.num("shortcut_columns",4).coerceIn(2,6)
+                            items.chunked(columns).forEach{row->Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                                row.forEach{(title,mark,url)->ShortcutTile(title,mark,Modifier.weight(1f)){if(url.isNotEmpty())navigate(url) else if(mark=="+")safe{openShortcuts()}else safe{openRecords("bookmarks")}}}
+                                repeat(columns-row.size){Spacer(Modifier.weight(1f))}
+                            }}
                         }
-                    }else{
-                        Spacer(Modifier.height(48.dp))
-                        BrowserMark()
-                        Spacer(Modifier.height(16.dp))
-                        Text(if(privateMode)"Private browsing" else "Mooncell",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold)
+                        if(recent.isNotEmpty())ChromeSection("Recent websites"){recent.forEach{r->ChromeRow(r.optString("title").ifBlank{r.optString("url")},r.optString("url"),"history"){navigate(r.optString("url"))}}}
+                        if(ui.on("start_search",true)&&ui.ui("search_position")=="bottom")SearchBox()
                     }
-                    if(privateMode){
-                        Text("Private tabs aren’t saved when you close the browser.",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,modifier=Modifier.padding(top=10.dp,bottom=if(compact)12.dp else 24.dp))
-                    }else{
-                        Spacer(Modifier.height(if(compact)12.dp else 30.dp))
-                        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
-                            Text("Quick sites",style=MaterialTheme.typography.titleMedium)
-                            ChromeButton("edit","Manage shortcuts",{safe{openShortcuts()}})
-                        }
-                        val items=shortcuts.map{Triple(it.getString("title"),it.getString("title").take(1),it.getString("url"))}+listOf(Triple("Bookmarks","bookmarks",""),Triple("Add site","+",""))
-                        items.chunked(4).forEach{row->
-                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                                row.forEach{(title,mark,url)->ShortcutTile(title,mark,Modifier.weight(1f)){
-                                    if(url.isNotEmpty())navigate(url) else if(mark=="+")safe{openShortcuts()} else safe{openRecords("bookmarks")}
-                                }}
-                                repeat(4-row.size){Spacer(Modifier.weight(1f))}
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(if(compact)12.dp else 32.dp))
+                    Spacer(Modifier.height(12.dp))
                 }
             }
         }
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
     @Composable private fun AddressBar(){
         val focus=LocalFocusManager.current
         val keyboard=LocalSoftwareKeyboardController.current
         var editing by remember(selected?.owner,selected?.id){mutableStateOf(false)}
         val finishEditing={focus.clearFocus();keyboard?.hide();editing=false;Unit}
-        val addressColor by animateColorAsState(if(editing)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,tween(140),label="address focus")
-        Surface(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=6.dp).mooncellEnter(Unit).animateContentSize(),shape=RoundedCornerShape(if(editing)22.dp else 28.dp),color=addressColor){
-            Row(Modifier.fillMaxWidth().then(if(editing)Modifier else Modifier.pointerInput(Unit){
+        val ui=chromeOptions
+        val actions=ui.order("toolbar_buttons",listOf("home","reload","menu"))
+        val extra=actions.size>4
+        val visible=if(extra)listOf("menu")else actions
+        val size=when(ui.ui("toolbar_size")){"compact"->42.dp;"large"->54.dp;else->48.dp}
+        fun actionLabel(action:String)=when(action){"home"->"Start page";"reload"->"Refresh page";"menu"->"Browser menu";"tabs"->"All tabs";"profiles"->"Manage profiles";else->uiLabel(action)}
+        val addressColor by animateColorAsState(if(editing)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,tween(uiDuration(140,ui)),label="address focus")
+        Column{
+        if(extra&&!editing)Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.Center){
+            actions.filter{it!="menu"}.forEach{action->ChromeButton(if(action=="profiles")"profile" else if(action=="tabs")"reorder" else action,actionLabel(action),{toolbarAction(action)},modifier=Modifier.size(size))}
+        }
+        Surface(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=6.dp).mooncellEnter(Unit),shape=RoundedCornerShape(when(ui.ui("address_style")){"flat"->4.dp;"rounded"->uiRadius(ui);else->28.dp}),color=addressColor){
+            Row(Modifier.fillMaxWidth().then(if(editing)Modifier else Modifier.pointerInput(ui.ui("swipe_left"),ui.ui("swipe_right")){
                 var distance=0f
                 detectHorizontalDragGestures(onDragStart={distance=0f},onDragEnd={
-                    if(kotlin.math.abs(distance)>=48.dp.toPx())safe{swipeTab(if(distance<0f)1 else -1)}
+                    if(kotlin.math.abs(distance)>=48.dp.toPx())toolbarAction(if(distance<0f)ui.ui("swipe_left","next_tab")else ui.ui("swipe_right","previous_tab"))
                 },onDragCancel={distance=0f}){change,amount->change.consume();distance+=amount}
             }).padding(horizontal=3.dp,vertical=2.dp),verticalAlignment=Alignment.CenterVertically){
-                ChromeButton("home","Start page",{finishEditing();navigate("about:blank")})
+                if(!editing&&visible.firstOrNull()!="menu")visible.firstOrNull()?.let{action->ChromeButton(if(action=="profiles")"profile" else if(action=="tabs")"reorder" else action,actionLabel(action),{toolbarAction(action)},modifier=Modifier.size(size))}
                 Icon(chromeIcon(if(!editing&&selected?.url?.startsWith("https://")==true)"privacy" else "search"),"Search engine: "+searchLabel(),Modifier.size(24.dp).clickable{finishEditing();openSearchSettings()},tint=MaterialTheme.colorScheme.onSurfaceVariant)
                 if(editing){
                     val requester=remember{FocusRequester()}
@@ -1250,15 +1362,16 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(Unit){requester.requestFocus();keyboard?.show()}
                     ChromeButton("forward","Go",{val value=input.text;finishEditing();navigate(value)})
                 }else{
-                    Box(Modifier.weight(1f).clickable{editing=true}.padding(horizontal=8.dp,vertical=12.dp).semantics{
+                    Box(Modifier.weight(1f).combinedClickable(onClick={editing=true},onLongClick=ui.ui("long_press","none").takeIf{it!="none"}?.let{action->{toolbarAction(action)}},onDoubleClick=ui.ui("double_tap","none").takeIf{it!="none"}?.let{action->{toolbarAction(action)}}).padding(horizontal=8.dp,vertical=12.dp).semantics{
                         customActions=listOf(CustomAccessibilityAction("Previous tab"){safe{swipeTab(-1)};true},CustomAccessibilityAction("Next tab"){safe{swipeTab(1)};true})
                     },contentAlignment=Alignment.CenterStart){
                         Text(address.ifBlank{"Search or type URL"},maxLines=1,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.bodyMedium,color=if(address.isBlank())MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
                     }
-                    ChromeButton("reload","Refresh page",{safe{refreshSelectedPage()}},enabled=selected!=null,modifier=Modifier.size(40.dp))
+                    visible.drop(if(visible.firstOrNull()=="menu")0 else 1).filter{it!="menu"}.forEach{action->ChromeButton(if(action=="profiles")"profile" else if(action=="tabs")"reorder" else action,actionLabel(action),{toolbarAction(action)},modifier=Modifier.size(size))}
                 }
                 ChromeButton("menu","Browser menu",{finishEditing();panel="menu"})
             }
+        }
         }
     }
 
@@ -1297,9 +1410,9 @@ class MainActivity : ComponentActivity() {
                     Text(profileName,style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
                     TextButton(onClick={refreshProfiles();panel="profiles"}){Text("Profiles")}
                 }
-                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                    listOf(Triple("Bookmarks","bookmarks",!privateMode),Triple("History","history",!privateMode),Triple("Downloads","downloads",true)).forEach{(label,icon,enabled)->
-                        Surface(Modifier.weight(1f).height(76.dp).clickable(enabled=enabled){safe{openRecords(icon)}},shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.secondaryContainer){
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    chromeOptions.order("quick_actions",listOf("bookmarks","history","downloads")).take(7).forEach{icon->val label=uiLabel(icon);val enabled=!privateMode||icon !in listOf("bookmarks","history")
+                        Surface(Modifier.width(96.dp).height(76.dp).clickable(enabled=enabled){panel="";toolbarAction(icon)},shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.secondaryContainer){
                             Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
                                 Icon(chromeIcon(icon),null,Modifier.size(24.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)
                                 Text(label,style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSecondaryContainer,modifier=Modifier.padding(top=8.dp))
@@ -1309,23 +1422,33 @@ class MainActivity : ComponentActivity() {
                 }
                 Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surfaceContainer){
                     Column{
-                        ChromeRow("New tab",icon="add"){safe{requestNewTab()}}
-                        ChromeRow("New private tab",icon="privacy"){safe{newTab(true)}}
-                        ChromeRow("Pin or group tab",icon="edit"){entry=selected?.group.orEmpty();panel="tabmeta"}
+                        chromeOptions.order("menu_actions",listOf("new_tab","private_tab","bookmark","tab_meta","extensions","backup","remote","subscriptions","site_block","settings","lock")).forEach{action->
+                            when(action){
+                                "new_tab"->ChromeRow("New tab",icon="add"){safe{requestNewTab()}}
+                                "private_tab"->ChromeRow("New private tab",icon="privacy"){safe{newTab(true)}}
+                                "bookmark"->if(!privateMode)ChromeRow("Bookmark current page",icon="bookmarks"){bookmarkCurrent()}
+                                "tab_meta"->ChromeRow("Pin or group tab",icon="edit"){entry=selected?.group.orEmpty();panel="tabmeta"}
+                                "extensions"->ChromeRow("Extensions",icon="extensions"){panel="extensions"}
+                                "backup"->if(!privateMode)ChromeRow("Backup & Restore",icon="privacy"){settingsContext=true;panel="settingsBackup"}
+                                "remote"->if(!privateMode)ChromeRow("Remote backup",icon="sync"){panel="remote"}
+                                "subscriptions"->ChromeRow("Filter subscriptions",icon="privacy"){panel="subscriptions"}
+                                "settings"->ChromeRow("Settings",icon="settings"){openSettings()}
+                                "lock"->if(appLockEnabled)ChromeRow("Lock now",icon="privacy"){lockNow()}
+                            }
+                        }
+                        if(!chromeOptions.on("strip_visible"))ChromeRow("All tabs",icon="reorder"){panel="";safe{showOverview()}}
                         if(!privateMode&&settings.optString("ad_block")=="true"&&selected?.url?.startsWith("http")==true){
                             val host=Uri.parse(selected!!.url).host?.lowercase()?.trimEnd('.').orEmpty()
                             if(settings.optString("javascript")=="true"&&host.contains('.')&&!WebBlocking.exempt(profile,selected!!.url)){
                                 ChromeRow(if(pickerTab===selected&&pickerUrl==selected?.url)"Save picked element" else "Block an element",icon="privacy"){safe{pickElement()}}
                                 if(pickerTab===selected)ChromeRow("Cancel element picker",icon="close"){safe{stopPicker();panel=""}}
                             }
-                            if(host.contains('.'))ChromeRow(if(WebBlocking.exempt(profile,selected!!.url))"Enable blocking on this site" else "Pause blocking on this site","$host · "+selected!!.blockedRequests.get()+" blocked","privacy"){safe{
+                            if(host.contains('.')&&"site_block" in chromeOptions.order("menu_actions",listOf("site_block")))ChromeRow(if(WebBlocking.exempt(profile,selected!!.url))"Enable blocking on this site" else "Pause blocking on this site","$host · "+selected!!.blockedRequests.get()+" blocked","privacy"){safe{
                                 val old=settings.optString("filter_exceptions").lines().filter{it.isNotBlank()}.toMutableSet()
                                 if(WebBlocking.exempt(profile,selected!!.url))old.removeAll{host==it||host.endsWith("."+it)}else old.add(host)
                                 setting("filter_exceptions",old.joinToString("\n"));panel="";refreshSelectedPage()
                             }}
                         }
-                        ChromeRow("Settings",icon="settings"){openSettings()}
-                        if(appLockEnabled)ChromeRow("Lock now",icon="privacy"){lockNow()}
                     }
                 }
                 Surface(shape=RoundedCornerShape(25.dp),color=MaterialTheme.colorScheme.surfaceContainerHigh){
@@ -1364,7 +1487,7 @@ class MainActivity : ComponentActivity() {
             if(settling)return
             dragTop=(dragTop+delta).coerceIn(0f,step*(preview.size-1).coerceAtLeast(0))
             val next=ProfileDragOrder.move(preview,id,ProfileDragOrder.slot(dragTop,step,preview.size))
-            if(next!==preview){preview=next;haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)}
+            if(next!==preview){preview=next;if(chromeOptions.on("haptics"))haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)}
         }
         fun finishDrag(commit:Boolean){
             val id=dragging?:return
@@ -1445,7 +1568,7 @@ class MainActivity : ComponentActivity() {
                                         if(dragging==null){
                                             preview=profiles.map{it.id};dragTop=slotY
                                             dragging=p.id;settling=false;menuId=null
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            if(chromeOptions.on("haptics"))haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         }
                                     },
                                     onDragEnd={if(dragging==p.id)finishDrag(true)},
@@ -1597,10 +1720,12 @@ class MainActivity : ComponentActivity() {
                             ChromeRow("Manual remote backup",icon="sync",enabled=tabs.none{it.privateMode}){panel="remote"}
                         }
                     }
+                    "customization" -> if(customization.has("schema"))CustomizationEditor(profile,customization,{applyCustomization(it)},{notifyUser(it)})
+                    "settingsUpdates" -> UpdateSettings()
                     "settingsAbout" -> {
                         ChromeSection("App"){
                             ChromeRow("Default browser","Android system settings","settings"){safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))}}
-                            ChromeRow("Version","0.8.24","info",enabled=false){}
+                            ChromeRow("Version",AppUpdates.currentVersion(this@MainActivity),"info",enabled=false){}
                         }
                     }
                     "shortcuts" -> {
@@ -1619,6 +1744,8 @@ class MainActivity : ComponentActivity() {
                             shortcuts.forEach{row->
                                 Row(Modifier.fillMaxWidth().padding(14.dp),verticalAlignment=Alignment.CenterVertically){
                                     Column(Modifier.weight(1f)){Text(row.getString("title"),style=MaterialTheme.typography.titleMedium);Text(row.getString("url"),style=MaterialTheme.typography.bodySmall,maxLines=1,overflow=TextOverflow.Ellipsis)}
+                                    ChromeButton("up","Move shortcut up",{safe{NativeCore.call("shortcut_move","profile" to profile,"id" to row.getLong("id"),"direction" to -1);reloadShortcuts()}})
+                                    ChromeButton("down","Move shortcut down",{safe{NativeCore.call("shortcut_move","profile" to profile,"id" to row.getLong("id"),"direction" to 1);reloadShortcuts()}})
                                     ChromeButton("delete","Remove shortcut",{safe{NativeCore.call("shortcut_remove","profile" to profile,"id" to row.getLong("id"));reloadShortcuts()}})
                                 }
                             }
@@ -1937,7 +2064,7 @@ class MainActivity : ComponentActivity() {
         val currentOwner=profile
         LaunchedEffect(currentOwner,currentId,rows.size){
             val index=rows.indexOfFirst{it.getLong("profile")==currentOwner&&it.getLong("id")==currentId}
-            if(index>=0&&state.layoutInfo.visibleItemsInfo.none{it.index==index})state.animateScrollToItem(index)
+            if(index>=0&&state.layoutInfo.visibleItemsInfo.none{it.index==index})if(uiMotion(chromeOptions)==0)state.scrollToItem(index)else state.animateScrollToItem(index)
         }
         Row(Modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=4.dp).mooncellEnter(Unit),verticalAlignment=Alignment.CenterVertically){
             ChromeButton("profile","Manage profiles",{refreshProfiles();panel="profiles"},modifier=Modifier.size(42.dp))
@@ -1951,13 +2078,15 @@ class MainActivity : ComponentActivity() {
                     val url=tab?.pendingUrl?:tab?.url?:row.optString("url","about:blank")
                     val title=tab?.security?.takeIf{it.isNotBlank()}?:(tab?.title?:row.optString("title")).ifBlank{if(url=="about:blank")"Start page" else url}
                     val active=owner==currentOwner&&id==currentId
-                    val label=name+if(privateMode)" · Private" else ""
-                    val color by animateColorAsState(if(active)MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,tween(150),label="active tab")
-                    val foreground=if(active)MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface
-                    Surface(shape=RoundedCornerShape(15.dp),color=color,modifier=Modifier.widthIn(min=84.dp,max=132.dp).heightIn(min=46.dp).selectable(selected=active,onClick={if(!active)safe{selectOverview(row)}},role=Role.Tab).semantics{contentDescription=(if(active)"Active tab, " else "Tab, ")+label+", "+title}){
+                    val identity=customization.optJSONObject("identities")?.optJSONObject(owner.toString());val mark=identity?.optString("icon").orEmpty();val badge=uiColor(identity?.optString("accent").orEmpty())
+                    val label=(if(mark.isNotBlank())"$mark " else "")+name+if(privateMode)" · Private" else ""
+                    val color by animateColorAsState(if(active)badge?:MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,tween(uiDuration(150,chromeOptions)),label="active tab")
+                    val foreground=if(active&&badge!=null)uiContrast(badge) else if(active)MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface
+                    Surface(shape=RoundedCornerShape(15.dp),color=color,modifier=Modifier.widthIn(min=if(chromeOptions.ui("tab_style")=="compact")64.dp else 84.dp,max=if(chromeOptions.ui("tab_style")=="expanded")200.dp else 132.dp).heightIn(min=46.dp).selectable(selected=active,onClick={if(!active)safe{selectOverview(row)}},role=Role.Tab).semantics{contentDescription=(if(active)"Active tab, " else "Tab, ")+label+", "+title}){
                         Column(Modifier.padding(horizontal=10.dp,vertical=5.dp),verticalArrangement=Arrangement.Center){
-                            Text(label,style=MaterialTheme.typography.labelLarge,color=foreground,fontWeight=if(active)FontWeight.SemiBold else FontWeight.Normal,maxLines=1,overflow=TextOverflow.Ellipsis)
-                            Text(title,style=MaterialTheme.typography.labelSmall,color=if(active)foreground else MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+                            if(chromeOptions.on("favicons",false))tab?.session?.favicon?.let{Image(it.asImageBitmap(),"Website favicon",Modifier.size(16.dp))}
+                            if(chromeOptions.on("profile_labels")||privateMode)Text(label,style=MaterialTheme.typography.labelLarge,color=foreground,fontWeight=if(active)FontWeight.SemiBold else FontWeight.Normal,maxLines=1,overflow=TextOverflow.Ellipsis)
+                            if(chromeOptions.on("tab_titles")||!chromeOptions.on("profile_labels"))Text(title,style=MaterialTheme.typography.labelSmall,color=if(active)foreground else MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -1974,15 +2103,15 @@ class MainActivity : ComponentActivity() {
         val fullPanel=panel.isNotEmpty()&&panel!="menu"&&panel!="chooseProfile"&&panel!="homepage"&&panel!="tabmeta"
         val covered=fullPanel||overview
         val transition=remember{Animatable(0f)}
-        LaunchedEffect(profile,selected?.id){transition.snapTo(.14f);transition.animateTo(0f,tween(190))}
+        LaunchedEffect(profile,selected?.id){toolbarHidden=false;transition.snapTo(if(uiMotion(chromeOptions)==0)0f else .14f);transition.animateTo(0f,tween(uiDuration(190,chromeOptions)))}
         val focusManager=LocalFocusManager.current
         LaunchedEffect(covered){if(covered)focusManager.clearFocus()}
         Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface){
           Box(Modifier.fillMaxSize()){
             Column(Modifier.fillMaxSize().then(if(covered)Modifier.clearAndSetSemantics{} else Modifier).windowInsetsPadding(WindowInsets.safeDrawing)){
-                GlobalTabStrip()
-                if(settings.optString("toolbar","bottom")=="top")AddressBar()
-                AnimatedVisibility(selected?.loading==true,enter=fadeIn(tween(120)),exit=fadeOut(tween(160))){LinearProgressIndicator(Modifier.fillMaxWidth())}
+                if(chromeOptions.on("strip_visible")&&chromeOptions.ui("strip_position","top")=="top")GlobalTabStrip()
+                if(toolbarPosition()=="top"&&!toolbarHidden)AddressBar()
+                AnimatedVisibility(selected?.loading==true,enter=fadeIn(tween(uiDuration(120,chromeOptions))),exit=fadeOut(tween(uiDuration(160,chromeOptions)))){LinearProgressIndicator(Modifier.fillMaxWidth())}
                 Box(Modifier.weight(1f).fillMaxWidth()){
                     val tab=selected
                     // Retained pages stay attached to one host across profile changes.
@@ -1998,7 +2127,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },onRelease={it.removeAllViews()})
                     val target=tab?.pendingUrl?:tab?.url
-                    if(target=="about:blank")StartPage()
+                    if(target=="about:blank"){if(!covered)StartPage()}
                     else if(tab!=null&&tab.session==null){
                         Column(Modifier.align(Alignment.Center).padding(20.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             Text(providerError.ifBlank{"Page is not loaded."})
@@ -2020,10 +2149,12 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     if(!covered){
+                        if(toolbarHidden)FilledTonalButton(onClick={toolbarHidden=false},modifier=Modifier.align(Alignment.BottomEnd).padding(6.dp)){Text("Show toolbar")}
                         Box(Modifier.matchParentSize().graphicsLayer{alpha=transition.value}.background(MaterialTheme.colorScheme.surface))
                     }
                 }
-                if(settings.optString("toolbar","bottom")!="top")AddressBar()
+                if(toolbarPosition()!="top"&&!toolbarHidden)AddressBar()
+                if(chromeOptions.on("strip_visible")&&chromeOptions.ui("strip_position")=="bottom")GlobalTabStrip()
             }
             if(covered)Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.surface){
                 if(fullPanel)Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)){

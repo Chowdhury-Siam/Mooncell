@@ -4,8 +4,8 @@ use super::{Result,str_arg};
 use adblock::{Engine, lists::{FilterSet,ParseOptions},request::Request};
 use serde_json::{Value,json};
 use std::cell::RefCell;
-thread_local! {static ENGINE:RefCell<Option<(i64,Engine)>>=const{RefCell::new(None)};}
-const MAX_RULES:usize=8*1024*1024;
+thread_local! {static ENGINE:RefCell<Vec<(i64,Engine)>>=const{RefCell::new(Vec::new())};}
+const MAX_RULES:usize=18*1024*1024;
 fn domain(s:&str)->bool{
     s.contains('.')&&s.len()<=253&&s.split('.').all(|p|!p.is_empty()&&p.len()<=63&&p.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))
 }
@@ -23,7 +23,7 @@ fn normalize(source:&str)->String{
     out
 }
 fn compile(source:&str)->Result<Engine>{
-    if source.len()>MAX_RULES{return Err("Advanced rules exceed 8 MiB".into())}
+    if source.len()>MAX_RULES{return Err("Advanced rules exceed 18 MiB".into())}
     let hosts:Vec<String>=serde_json::from_str(include_str!("../../android/app/src/main/assets/blocker/hosts.json"))?;
     let mut rules=normalize(source);
     for host in hosts{rules.push_str("||");rules.push_str(&host);rules.push_str("^\n")}
@@ -56,11 +56,11 @@ pub fn dispatch(request:&Value)->Result<Value>{
     let op=str_arg(request,"op")?;
     let p=request["profile"].as_i64().ok_or("Missing filter profile")?;
     match op{
-        "engine_configure"=>{let engine=compile(str_arg(request,"rules")?)?;ENGINE.with(|e|*e.borrow_mut()=Some((p,engine)));Ok(json!(true))}
-        "engine_clear"=>{ENGINE.with(|e|*e.borrow_mut()=None);Ok(json!(true))}
+        "engine_configure"=>{let engine=compile(str_arg(request,"rules")?)?;ENGINE.with(|e|{let mut e=e.borrow_mut();e.retain(|(owner,_)|*owner!=p);if e.len()>=4{e.remove(0);}e.push((p,engine));});Ok(json!(true))}
+        "engine_clear"=>{ENGINE.with(|e|e.borrow_mut().retain(|(owner,_)|*owner!=p));Ok(json!(true))}
         "engine_check"|"engine_cosmetic"=>ENGINE.with(|e|{
-            let e=e.borrow();let Some((owner,engine))=e.as_ref() else{return Ok(Value::Null)};
-            if *owner!=p{return Ok(Value::Null)}
+            let mut e=e.borrow_mut();let Some(i)=e.iter().position(|(owner,_)|*owner==p) else{return Ok(Value::Null)};
+            let entry=e.remove(i);e.push(entry);let engine=&e.last().unwrap().1;
             if op=="engine_cosmetic"{return selectors(engine,request)}
             let url=str_arg(request,"url")?;let source=str_arg(request,"source")?;
             if !valid_url(url)||!valid_url(source){return Ok(Value::Null)}

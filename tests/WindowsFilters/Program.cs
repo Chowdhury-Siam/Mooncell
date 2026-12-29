@@ -142,3 +142,24 @@ Check(RejectUpdate(updateJson.Replace("github.com/Chowdhury-Siam","example.org/C
 Check(RejectUpdate(updateJson.Replace(updateDigest,"")),"reject undigested update");
 Check(RejectUpdate(updateJson.Replace("\"prerelease\":false","\"prerelease\":true")),"reject prerelease");
 Check(RejectUpdate(updateJson.Replace("Windows-x64-Setup.exe","Windows-x64.zip")),"reject portable ZIP as updater");
+
+
+// Hold the matcher on a synthetic request to prove the caller is not blocked.
+// The fixture never touches the actual browser database or native DLL.
+BlockingWorker.Configure(777,"fixture");
+Check(Core.Configured.Wait(TimeSpan.FromSeconds(5)),"filter worker ready");
+var pendingFilter=BlockingWorker.CheckAsync(777,"fixture","https://blocked.example/a","https://site.example/","script","GET");
+Check(!pendingFilter.IsCompleted,"filter request returns an asynchronous operation");
+Check(Core.MatcherEntered.Wait(TimeSpan.FromSeconds(5)),"worker received request");
+Check(await pendingFilter==null,"slow filter uses bounded fallback");
+Core.ReleaseMatcher.Set();
+await Task.Delay(100);
+bool? decision=null;
+for(int attempt=0;attempt<10&&!decision.HasValue;attempt++)
+    decision=await BlockingWorker.CheckAsync(777,"fixture","https://blocked.example/a","https://site.example/","script","GET");
+Check(decision==true,"filter worker recovers and preserves block result");
+decision=null;
+for(int attempt=0;attempt<10&&!decision.HasValue;attempt++)
+    decision=await BlockingWorker.CheckAsync(778,"fixture","https://blocked.example/a","https://site.example/","script","GET");
+Check(decision==false,"filter worker maintains separate profile identity");
+BlockingWorker.Clear(777);BlockingWorker.Clear(778);

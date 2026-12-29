@@ -37,8 +37,10 @@ import androidx.compose.ui.unit.dp
 
 /** Short compositor-only entrance transitions; never animate the live web view. */
 internal fun Modifier.mooncellEnter(key:Any?):Modifier=composed {
-    val progress=remember(key){Animatable(0f)}
-    LaunchedEffect(key){progress.animateTo(1f,spring(dampingRatio=Spring.DampingRatioNoBouncy,stiffness=Spring.StiffnessMedium))}
+    val options=LocalChromeOptions.current
+    val motion=uiMotion(options)
+    val progress=remember(key){Animatable(if(motion==0)1f else 0f)}
+    LaunchedEffect(key,motion){if(motion==0)progress.snapTo(1f) else progress.animateTo(1f,if(motion==100)spring(dampingRatio=Spring.DampingRatioNoBouncy,stiffness=Spring.StiffnessMedium) else tween(uiDuration(230,options)))}
     graphicsLayer {
         alpha=0.65f+0.35f*progress.value
         translationY=(1f-progress.value)*8.dp.toPx()
@@ -70,6 +72,10 @@ private val extensionGlyph=ImageVector.Builder("BrowserExtension",24.dp,24.dp,24
 
 internal fun chromeIcon(name:String):ImageVector=when(name){
     "home"->Icons.Default.Home
+    "up"->Icons.Default.KeyboardArrowUp
+    "down"->Icons.Default.KeyboardArrowDown
+    "profiles"->Icons.Default.Person
+    "tabs"->Icons.Default.List
     "back"->Icons.Default.ArrowBack
     "forward"->Icons.Default.ArrowForward
     "reload"->Icons.Default.Refresh
@@ -97,7 +103,8 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
 @Composable internal fun ChromeButton(icon:String,label:String,onClick:()->Unit,enabled:Boolean=true,modifier:Modifier=Modifier){
     val interaction=remember{MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if(pressed)0.94f else 1f,spring(dampingRatio=Spring.DampingRatioMediumBouncy,stiffness=Spring.StiffnessHigh),label="button press")
+    val options=LocalChromeOptions.current
+    val scale by animateFloatAsState(if(pressed&&uiMotion(options)>0)0.94f else 1f,if(uiMotion(options)==100)spring(dampingRatio=Spring.DampingRatioMediumBouncy,stiffness=Spring.StiffnessHigh) else tween(uiDuration(120,options)),label="button press")
     IconButton(onClick=onClick,enabled=enabled,interactionSource=interaction,modifier=modifier.graphicsLayer{scaleX=scale;scaleY=scale}){
         Icon(chromeIcon(icon),contentDescription=label,modifier=Modifier.size(23.dp))
     }
@@ -114,7 +121,7 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
 @Composable internal fun ChromeSection(title:String,content:@Composable ColumnScope.()->Unit){
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
         Text(title,style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary,modifier=Modifier.padding(start=12.dp))
-        Surface(shape=RoundedCornerShape(24.dp),color=MaterialTheme.colorScheme.surfaceContainer){
+        Surface(shape=RoundedCornerShape(uiRadius(LocalChromeOptions.current)),color=MaterialTheme.colorScheme.surfaceContainer){
             Column(Modifier.fillMaxWidth(),content=content)
         }
     }
@@ -124,8 +131,9 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
 @Composable internal fun ChromeRow(title:String,subtitle:String="",icon:String,enabled:Boolean=true,onLongClick:(()->Unit)?=null,onClick:()->Unit){
     val interaction=remember{MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if(pressed)0.985f else 1f,spring(stiffness=Spring.StiffnessHigh),label="row press")
-    Row(Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale}.then(if(onLongClick==null)Modifier.clickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onClick=onClick) else Modifier.combinedClickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onLongClickLabel="Profile options",onLongClick=onLongClick,onClick=onClick)).padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)){
+    val options=LocalChromeOptions.current
+    val scale by animateFloatAsState(if(pressed&&uiMotion(options)>0)0.985f else 1f,if(uiMotion(options)==100)spring(stiffness=Spring.StiffnessHigh) else tween(uiDuration(120,options)),label="row press")
+    Row(Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale}.then(if(onLongClick==null)Modifier.clickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onClick=onClick) else Modifier.combinedClickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onLongClickLabel="Profile options",onLongClick=onLongClick,onClick=onClick)).padding(horizontal=14.dp,vertical=when(options.ui("density")){"compact"->6.dp;"spacious"->15.dp;else->10.dp}),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)){
         Surface(shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.secondaryContainer){
             Box(Modifier.size(39.dp),contentAlignment=Alignment.Center){Icon(chromeIcon(icon),null,Modifier.size(21.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)}
         }
@@ -150,9 +158,10 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
 @Composable internal fun ShortcutTile(title:String,mark:String,modifier:Modifier=Modifier,onClick:()->Unit){
     val interaction=remember{MutableInteractionSource()}
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if(pressed)0.94f else 1f,spring(stiffness=Spring.StiffnessHigh),label="shortcut press")
+    val options=LocalChromeOptions.current
+    val scale by animateFloatAsState(if(pressed&&uiMotion(options)>0)0.94f else 1f,if(uiMotion(options)==100)spring(stiffness=Spring.StiffnessHigh) else tween(uiDuration(120,options)),label="shortcut press")
     Column(modifier.graphicsLayer{scaleX=scale;scaleY=scale}.clickable(interactionSource=interaction,indication=LocalIndication.current,onClick=onClick).padding(vertical=8.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(8.dp)){
-        Surface(Modifier.size(58.dp),shape=RoundedCornerShape(20.dp),color=MaterialTheme.colorScheme.secondaryContainer){
+        Surface(Modifier.size(when(options.ui("shortcut_size")){"small"->44.dp;"large"->72.dp;else->58.dp}),shape=RoundedCornerShape(uiRadius(options)),color=MaterialTheme.colorScheme.secondaryContainer){
             Box(contentAlignment=Alignment.Center){
                 if(mark=="+"||mark=="bookmarks")Icon(chromeIcon(if(mark=="+")"add" else mark),null,Modifier.size(26.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)
                 else Text(mark.take(2).uppercase(),style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold,color=MaterialTheme.colorScheme.onSecondaryContainer)

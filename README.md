@@ -1,4 +1,4 @@
-# Mooncell v0.8.33
+# Mooncell v0.8.35
 
 Lightweight native browser for Android, Windows and Linux. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -7,6 +7,17 @@ Lightweight native browser for Android, Windows and Linux. Shared Rust/SQLite co
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
 | Linux x64 | GTK 4 / Python | WebKitGTK 6.0 |
+
+## v0.8.35 — Windows tab scrolling and drag reordering
+
+- Windows tab overview has a dedicated vertical scroll viewport with mouse wheel and scrollbar support, fixed search/filter controls, and drag-to-reorder preview cards with edge auto-scroll.
+- Drag a tab in the top strip to reorder it across profiles; the overview and strip share the existing durable Rust tab order. No tab is selected, recreated or reloaded by a reorder. Private tab ordering remains in memory and pinned tabs stay in their own section.
+- Tab cards follow the pointer with drop feedback, while normal clicks and close buttons retain their existing actions.
+
+## v0.8.34 — Permanent download deletion
+
+- Completed download cards offer a visible Delete action on Android, Windows and Linux, with explicit confirmation. The exact saved file is removed directly from storage, then the corresponding download record is cleared. Failed deletion keeps the record available for retry. Already-missing files may be removed from history; deleting a file does not delete separate copies or backups.
+- Android uses MediaStore for public Downloads and supports existing internally saved files (including private sessions). Windows and Linux delete the recorded filesystem file without sending it to the Recycle Bin or Trash. Directory and symbolic-link targets are refused; active transfers and other profile records are not eligible. Remove record only remains available where previously supported.
 
 ## v0.8.33 — Downloads, password manager and organized workspace
 

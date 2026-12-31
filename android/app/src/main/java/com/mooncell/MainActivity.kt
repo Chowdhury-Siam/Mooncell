@@ -2030,6 +2030,30 @@ class MainActivity : ComponentActivity() {
         var showOptions by remember(owner,privateMode){mutableStateOf(false)}
         var sort by remember(owner,privateMode){mutableStateOf("Newest")}
         var detail by remember(owner,privateMode){mutableStateOf<JSONObject?>(null)}
+        var deleteTarget by remember(owner,privateMode){mutableStateOf<JSONObject?>(null)}
+        var deleting by remember(owner,privateMode){mutableStateOf(false)}
+        var deleteError by remember(owner,privateMode){mutableStateOf("")}
+        val scope=rememberCoroutineScope()
+        deleteTarget?.let{item->
+            AlertDialog(onDismissRequest={if(!deleting)deleteTarget=null},shape=RoundedCornerShape(28.dp),
+                icon={Icon(chromeIcon("delete"),null,tint=MaterialTheme.colorScheme.error)},title={Text("Permanently delete file?")},
+                text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+                    Text("Delete ${item.optString("name")} from this device and remove its download record? This cannot be undone.")
+                    if(deleteError.isNotBlank())Text(deleteError,color=MaterialTheme.colorScheme.error)
+                }},
+                confirmButton={Button(enabled=!deleting,colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error,contentColor=MaterialTheme.colorScheme.onError),onClick={
+                    deleting=true;deleteError=""
+                    scope.launch{
+                        try{
+                            withContext(Dispatchers.IO){Downloads.deleteCompleted(this@MainActivity,owner,privateMode,item.getLong("id"),item.getString("path"))}
+                            records=withContext(Dispatchers.IO){Downloads.list(owner,privateMode)}
+                            deleteTarget=null;notifyUser("File deleted")
+                        }catch(e:kotlinx.coroutines.CancellationException){throw e}
+                        catch(e:Exception){deleteError=e.message?:"Could not delete file"}
+                        finally{deleting=false}
+                    }
+                }){Text(if(deleting)"Deleting…" else "Delete permanently")}},dismissButton={TextButton(enabled=!deleting,onClick={deleteTarget=null}){Text("Cancel")}})
+        }
         val rates=remember(owner,privateMode){mutableStateMapOf<Long,Long>()}
         LaunchedEffect(owner,privateMode){
             val previous=mutableMapOf<Long,Long>();var timestamp=android.os.SystemClock.elapsedRealtime()
@@ -2148,7 +2172,13 @@ class MainActivity : ComponentActivity() {
                             TextButton(onClick={safe{saveDownload(item)}}){Text("Save")}
                             TextButton(onClick={safe{Downloads.share(this@MainActivity,item.getString("path"))}}){Text("Share")}
                         }
-                        if(!privateMode&&state !in listOf("In progress","Queued"))TextButton(onClick={safe{Downloads.remove(this@MainActivity,owner,id);openRecords("downloads")}}){Text("Remove record")}
+                        if(!privateMode&&state !in listOf("In progress","Queued","Completed"))TextButton(onClick={safe{Downloads.remove(this@MainActivity,owner,id);openRecords("downloads")}}){Text("Remove record")}
+                    }
+                    if(state=="Completed")Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
+                        TextButton(enabled=!deleting,onClick={deleteError="";deleteTarget=item},colors=ButtonDefaults.textButtonColors(contentColor=MaterialTheme.colorScheme.error)){
+                            Icon(chromeIcon("delete"),null,Modifier.size(18.dp));Spacer(Modifier.width(6.dp));Text("Delete")
+                        }
+                        if(!privateMode)TextButton(onClick={safe{Downloads.remove(this@MainActivity,owner,id);openRecords("downloads")}}){Text("Remove record only")}
                     }
                 }
             }

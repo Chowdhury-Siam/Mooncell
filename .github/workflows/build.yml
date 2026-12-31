@@ -299,22 +299,7 @@ jobs:
           } finally { Remove-Item $pfx -Force -ErrorAction SilentlyContinue }
       - name: Build Windows installer
         shell: pwsh
-        run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          function Get-InnoVersion {
-            if (-not (Test-Path $iscc)) { return [version]'0.0' }
-            $file = (Get-Item $iscc).VersionInfo
-            return [version]::new($file.FileMajorPart,$file.FileMinorPart,$file.FileBuildPart,$file.FilePrivatePart)
-          }
-          # Dynamic light/dark setup styling requires Inno Setup 6.6 or newer.
-          # Prefer the runner's installed compiler; upgrade only if necessary.
-          if ((Get-InnoVersion) -lt [version]'6.6.1') {
-            choco upgrade innosetup --version=6.6.1 --no-progress -y
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          if ((Get-InnoVersion) -lt [version]'6.6.1') { throw 'Inno Setup 6.6.1 or later is required' }
-          & $iscc windows/installer/NativeBrowser.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: ./scripts/build-windows-installer.ps1
       - name: Optional Windows installer signing
         if: github.event_name != 'pull_request'
         shell: pwsh

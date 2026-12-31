@@ -223,6 +223,7 @@ internal sealed partial class BrowserWindow : Window
     }
     private readonly Dictionary<long,CoreWebView2DownloadOperation> liveDownloads=[];
     private readonly Dictionary<long,(string Name,string Path,CoreWebView2DownloadOperation Operation)> privateDownloads=[];
+    private readonly HashSet<long> publishingDownloads=[];
     private readonly string? startupUrl;
     private readonly string? smokeReport;
     private string Setting(string key,string fallback="") => settings.ValueKind==JsonValueKind.Object && settings.TryGetProperty(key,out var v) ? v.GetString()??fallback : fallback;
@@ -879,15 +880,49 @@ internal sealed partial class BrowserWindow : Window
             var filters=new Grid{ColumnSpacing=8};filters.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});filters.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});Grid.SetRow(filters,1);panel.Children.Add(filters);
             var type=new ComboBox{ItemsSource=new[]{"All tabs","Regular","Private"},SelectedIndex=0,HorizontalAlignment=HorizontalAlignment.Stretch,MinWidth=0};filters.Children.Add(type);
             var filter=new ComboBox{ItemsSource=new[]{"All profiles"}.Concat(rows.Select(t=>t.Profile).Distinct()).ToArray(),SelectedIndex=0,HorizontalAlignment=HorizontalAlignment.Stretch,MinWidth=0};Grid.SetColumn(filter,1);filters.Children.Add(filter);
-            var grid=new Grid{ColumnSpacing=10,RowSpacing=10};if(MotionEnabled)grid.ChildrenTransitions=new TransitionCollection{new AddDeleteThemeTransition()};
+            var grid=new Grid{ColumnSpacing=10,RowSpacing=10,Background=new SolidColorBrush(Microsoft.UI.Colors.Transparent)};if(MotionEnabled)grid.ChildrenTransitions=new TransitionCollection{new AddDeleteThemeTransition(),new RepositionThemeTransition()};
             int requested=Ui("overview")=="list"?1:Math.Clamp(UiNum("grid_columns",0)==0?2:UiNum("grid_columns",2),1,4);
             int columns=DesktopLayout.Columns(DesktopLayout.BodyWidth(root.ActualWidth,720),requested,160,10);
             double previewHeight=Ui("preview_size") switch{"small"=>76,"large"=>160,_=>110};
-            var viewport=new ScrollViewer{Content=grid,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,HorizontalContentAlignment=HorizontalAlignment.Stretch};
+            var viewport=new ScrollViewer{Content=grid,VerticalScrollMode=ScrollMode.Enabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollMode=ScrollMode.Disabled,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,HorizontalContentAlignment=HorizontalAlignment.Stretch,ZoomMode=ZoomMode.Disabled,MinHeight=0};
+            // The inner grid owns wheel scrolling, even when a focused button
+            // or the native ContentDialog's outer scroll host handles the event.
+            grid.AddHandler(UIElement.PointerWheelChangedEvent,new PointerEventHandler((_,e)=>{
+                var properties=e.GetCurrentPoint(viewport).Properties;
+                if(properties.IsHorizontalMouseWheel)return;
+                var offset=Math.Clamp(viewport.VerticalOffset-properties.MouseWheelDelta/120.0*96,0,viewport.ScrollableHeight);
+                viewport.ChangeView(null,offset,null,true);e.Handled=true;
+            }),true);
             Grid.SetRow(viewport,2);panel.Children.Add(viewport);
             var d=Dialog("Open tabs · "+rows.Count,panel,720,680);d.PrimaryButtonText="New tab";
             WorkspaceTab? chosen=null,remove=null;
+            var previewCards=new List<(WorkspaceTab Model,Border Card)>();
+            // Keep the controls fixed; only the previews scroll. Explicitly
+            // bound the nested viewer to the available star row.
+            ScrollViewer? outerScroll=null;bool overviewOpen=false;
+            void FitOverview(){
+                if(!overviewOpen)return;
+                double height=DesktopLayout.BodyHeight(root.ActualHeight,680);
+                if(outerScroll is { ActualHeight:>0 })height=Math.Min(height,outerScroll.ActualHeight);
+                panel.Height=height;
+            }
+            SizeChangedEventHandler fitOuter=(_,_)=>DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,FitOverview);
+            d.Opened+=(_,_)=>{
+                overviewOpen=true;
+                // WinUI may wrap ContentDialog.Content in another ScrollViewer.
+                // Disable that enclosing scroll area so it cannot clip the
+                // search/filter headers or compete with the preview viewport.
+                for(DependencyObject? parent=VisualTreeHelper.GetParent(panel);parent!=null&&parent!=d;parent=VisualTreeHelper.GetParent(parent)){
+                    if(parent is not ScrollViewer host)continue;
+                    outerScroll=host;host.VerticalScrollMode=ScrollMode.Disabled;host.VerticalScrollBarVisibility=ScrollBarVisibility.Disabled;
+                    host.ChangeView(null,0,null,true);host.SizeChanged+=fitOuter;break;
+                }
+                root.SizeChanged+=fitOuter;FitOverview();
+                search.Focus(FocusState.Programmatic);viewport.ChangeView(null,0,null,true);
+            };
+            d.Closed+=(_,_)=>{overviewOpen=false;root.SizeChanged-=fitOuter;if(outerScroll!=null)outerScroll.SizeChanged-=fitOuter;};
             void Render(){
+                previewCards.Clear();
                 grid.Children.Clear();grid.RowDefinitions.Clear();grid.ColumnDefinitions.Clear();
                 for(int c=0;c<columns;c++)grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
                 var matches=rows.Where(t=>(type.SelectedIndex==0||(type.SelectedIndex==1&&!t.Private)||(type.SelectedIndex==2&&t.Private))&&(filter.SelectedIndex<=0||t.Profile==filter.SelectedItem?.ToString())&&
@@ -915,6 +950,18 @@ internal sealed partial class BrowserWindow : Window
                     var box=new Border{Child=card,CornerRadius=new CornerRadius(12),Padding=new Thickness(6),BorderThickness=new Thickness(t.Owner==profile&&t.Id==active?.Id?2:1)};
                     if(!palette.HighContrast){box.Background=t.Owner==profile&&t.Id==active?.Id?palette.Selected:palette.Container;box.BorderBrush=t.Owner==profile&&t.Id==active?.Id?palette.Primary:palette.Outline;}
                     Grid.SetRow(box,i/columns);Grid.SetColumn(box,i%columns);grid.Children.Add(box);
+                    previewCards.Add((t,box));
+                    WireTabDrag(open,close,box,viewport,()=>t,()=>previewCards,(source,target)=>{
+                        ReorderWorkspaceTab(source,target);
+                        rows=WorkspaceTabs();
+                        var positions=rows.Select((tab,index)=>(tab.Id,index)).ToDictionary(x=>x.Id,x=>x.index);
+                        // Move only existing cards. Keep images, focus, scroll
+                        // position and the filter/search selection intact.
+                        previewCards.Sort((a,b)=>positions[a.Model.Id].CompareTo(positions[b.Model.Id]));
+                        for(int j=0;j<previewCards.Count;j++){
+                            Grid.SetRow(previewCards[j].Card,j/columns);Grid.SetColumn(previewCards[j].Card,j%columns);
+                        }
+                    },false);
                 }
             }
             search.TextChanged+=(_,_)=>Render();filter.SelectionChanged+=(_,_)=>Render();type.SelectionChanged+=(_,_)=>Render();
@@ -1024,6 +1071,8 @@ internal sealed partial class BrowserWindow : Window
         row.Children.Add(open);Grid.SetColumn(close,1);row.Children.Add(close);
         var card=new Border{Child=row,Width=stripTabWidth,CornerRadius=new CornerRadius(16),Padding=new Thickness(3)};
         item=new StripCard{Model=t,Card=card,Open=open,Close=close,ProfileLabel=profileLabel,TitleLabel=titleLabel};
+        if(customizationScroller is { } viewport)
+            WireTabDrag(open,close,card,viewport,()=>item.Model,()=>stripCards.Values.Select(x=>(x.Model,x.Card)),ReorderWorkspaceTab,true);
         return item;
     }
     private void RefreshTabs(bool appearanceChanged=false) {
@@ -2162,7 +2211,7 @@ internal sealed partial class BrowserWindow : Window
                 if(!force&&lastUpdate.ElapsedMilliseconds<750)return;lastUpdate.Restart();
                 if(finalized)return;
                 if(op.State==CoreWebView2DownloadState.Completed){
-                    finalized=true;
+                    finalized=true;publishingDownloads.Add(id);
                     try{
                         var published=await Task.Run(()=>DownloadFolder.Publish(staged,name));
                         if(t.Private){if(privateDownloads.ContainsKey(id))privateDownloads[id]=(Path.GetFileName(published),published,op);}
@@ -2170,7 +2219,7 @@ internal sealed partial class BrowserWindow : Window
                     }catch(Exception error){
                         if(!t.Private)Core.Call("download_update",("profile",owner),("id",id),("status","Completed"),("received",op.BytesReceived),("total",Total()));
                         liveDownloads.Remove(id);status.Text="File kept in Mooncell; could not move to Downloads: "+error.Message;return;
-                    }
+                    }finally{publishingDownloads.Remove(id);}
                 }
                 try{if(!t.Private)Core.Call("download_update",("profile",owner),("id",id),("status",op.State==CoreWebView2DownloadState.InProgress?"In progress":op.State.ToString()),("received",op.BytesReceived),("total",Total()));}
                 catch(Exception ex){status.Text=ex.Message;}
@@ -2225,13 +2274,25 @@ internal sealed partial class BrowserWindow : Window
         void Resume(DownloadRow r){if(liveDownloads.TryGetValue(r.Id,out var native)&&native.CanResume)native.Resume();else DirectDownloads.Resume(owner,r.Id);}
         void Pause(DownloadRow r){if(liveDownloads.TryGetValue(r.Id,out var native))native.Pause();else DirectDownloads.Stop(r.Id,false);}
         void Cancel(DownloadRow r){if(liveDownloads.TryGetValue(r.Id,out var native))native.Cancel();else DirectDownloads.Stop(r.Id,true);}
+        void DeleteCompleted(DownloadRow selected){
+            var current=Read().FirstOrDefault(r=>r.Id==selected.Id);
+            if(current==null||current.State!="Completed"||current.Path!=selected.Path||publishingDownloads.Contains(selected.Id)||DirectDownloads.Contains(selected.Id))
+                throw new InvalidOperationException("Download changed or is still active. Try again.");
+            if(privateMode){
+                DownloadFolder.DeleteCompletedFile(current.Path);
+                privateDownloads.Remove(current.Id);
+            }else{
+                Core.Call("download_delete_file",("profile",owner),("id",current.Id),("path",current.Path));
+            }
+            liveDownloads.Remove(current.Id);
+        }
         void Safe(Action action){try{action();feedback.Text="";}catch(Exception error){feedback.Text=error.Message;}}
         List<DownloadRow> Read(){
-            if(privateMode)return privateDownloads.Select(kv=>new DownloadRow(kv.Key,kv.Value.Name,kv.Value.Path,kv.Value.Operation.State==CoreWebView2DownloadState.InProgress?"In progress":kv.Value.Operation.State.ToString(),kv.Value.Operation.BytesReceived,Math.Max(kv.Value.Operation.State==CoreWebView2DownloadState.Completed?kv.Value.Operation.BytesReceived:0,Convert.ToInt64(kv.Value.Operation.TotalBytesToReceive)),kv.Value.Operation.CanResume,kv.Value.Operation.Uri,"",kv.Value.Operation.MimeType,"",0,0)).ToList();
+            if(privateMode)return privateDownloads.Select(kv=>new DownloadRow(kv.Key,kv.Value.Name,kv.Value.Path,publishingDownloads.Contains(kv.Key)||kv.Value.Operation.State==CoreWebView2DownloadState.InProgress?"In progress":kv.Value.Operation.State.ToString(),kv.Value.Operation.BytesReceived,Math.Max(kv.Value.Operation.State==CoreWebView2DownloadState.Completed?kv.Value.Operation.BytesReceived:0,Convert.ToInt64(kv.Value.Operation.TotalBytesToReceive)),kv.Value.Operation.CanResume,kv.Value.Operation.Uri,"",kv.Value.Operation.MimeType,"",0,0)).ToList();
             return Core.Call("downloads",("profile",owner)).EnumerateArray().Select(r=>{
                 long id=r.GetProperty("id").GetInt64();string state=r.GetProperty("status").GetString()!;
                 long got=r.GetProperty("received").GetInt64(),total=r.GetProperty("total").GetInt64();bool resumable=r.GetProperty("can_resume").GetBoolean();
-                if(liveDownloads.TryGetValue(id,out var op)){state=op.State==CoreWebView2DownloadState.InProgress?"In progress":op.State.ToString();got=op.BytesReceived;total=Math.Max(op.State==CoreWebView2DownloadState.Completed?op.BytesReceived:0,Convert.ToInt64(op.TotalBytesToReceive));resumable=op.CanResume;}
+                if(liveDownloads.TryGetValue(id,out var op)){state=publishingDownloads.Contains(id)||op.State==CoreWebView2DownloadState.InProgress?"In progress":op.State.ToString();got=op.BytesReceived;total=Math.Max(op.State==CoreWebView2DownloadState.Completed?op.BytesReceived:0,Convert.ToInt64(op.TotalBytesToReceive));resumable=op.CanResume;}
                 return new DownloadRow(id,r.GetProperty("name").GetString()!,r.GetProperty("path").GetString()!,state,got,total,resumable,r.GetProperty("source").GetString()??"",r.GetProperty("final_url").GetString()??"",r.GetProperty("mime").GetString()??"",r.GetProperty("server").GetString()??"",r.GetProperty("connections").GetInt32(),r.GetProperty("limit_kib").GetInt64());
             }).ToList();
         }
@@ -2269,8 +2330,23 @@ internal sealed partial class BrowserWindow : Window
                         ButtonFor("Open",()=>System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(r.Path){UseShellExecute=true}));
                         ButtonFor("Folder",()=>{var start=new System.Diagnostics.ProcessStartInfo("explorer.exe"){UseShellExecute=false};start.ArgumentList.Add("/select,"+r.Path);System.Diagnostics.Process.Start(start);});
                     }
-                    if(!privateMode&&!ActiveRow(r))ButtonFor("Remove record",()=>{if(DirectDownloads.Contains(r.Id))return;liveDownloads.Remove(r.Id);DirectDownloads.Remove(owner,r.Id);});
-                    content.Children.Add(buttons);
+                    if(r.State=="Completed"&&!publishingDownloads.Contains(r.Id)){
+                        var confirmation=new StackPanel{Spacing=6,Visibility=Visibility.Collapsed};
+                        var delete=new Button{Content="Delete"};delete.Click+=(_,_)=>confirmation.Visibility=Visibility.Visible;buttons.Children.Add(delete);
+                        confirmation.Children.Add(ExtensionText("Permanently delete "+r.Name+" from this device and remove its record? This cannot be undone.\n"+r.Path));
+                        var controls=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8};
+                        var yes=new Button{Content="Delete permanently"};var no=new Button{Content="Cancel"};
+                        no.Click+=(_,_)=>confirmation.Visibility=Visibility.Collapsed;
+                        yes.Click+=(_,_)=>Safe(()=>{DeleteCompleted(r);Refresh();});
+                        controls.Children.Add(yes);controls.Children.Add(no);confirmation.Children.Add(controls);
+                        content.Children.Add(buttons);content.Children.Add(confirmation);
+                    }else content.Children.Add(buttons);
+                    if(!privateMode&&!ActiveRow(r)){
+                        var removeRecord=new Button{Content=r.State=="Completed"?"Remove record only":"Remove record"};removeRecord.Click+=(_,_)=>Safe(()=>{
+                            if(DirectDownloads.Contains(r.Id)||publishingDownloads.Contains(r.Id))return;
+                            liveDownloads.Remove(r.Id);DirectDownloads.Remove(owner,r.Id);Refresh();
+                        });content.Children.Add(removeRecord);
+                    }
                     var details=new StackPanel{Spacing=5};var host=DirectDownloads.Host(string.IsNullOrEmpty(r.FinalUrl)?r.Source:r.FinalUrl);
                     details.Children.Add(ExtensionText("Location: "+r.Path+"\nServer: "+host+"\nSize: "+(r.Total>0?DownloadSize(r.Total):"Unknown")+"\nType: "+(string.IsNullOrWhiteSpace(r.Mime)?"Unknown":r.Mime)));
                     if(!string.IsNullOrWhiteSpace(r.Server))details.Children.Add(ExtensionText("Server software: "+r.Server));
@@ -2315,7 +2391,7 @@ internal sealed partial class BrowserWindow : Window
         resumeAll.Click+=(_,_)=>{Safe(()=>{foreach(var r in rows.Where(Resumable))Resume(r);});Safe(Refresh);};
         search.TextChanged+=(_,_)=>Safe(Refresh);filters.SelectionChanged+=(_,_)=>Safe(Refresh);sort.SelectionChanged+=(_,_)=>Safe(Refresh);
         var timer=new Microsoft.UI.Xaml.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(900)};
-        timer.Tick+=(_,_)=>Safe(Refresh);
+        timer.Tick+=(_,_)=>{try{Refresh();}catch(Exception error){feedback.Text=error.Message;}};
         Safe(Refresh);timer.Start();try{await dialog.ShowAsync();}finally{managerClosed=true;previewCancellation.Cancel();timer.Stop();}
     }
 }

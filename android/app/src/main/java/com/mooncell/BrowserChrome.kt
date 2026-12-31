@@ -2,6 +2,8 @@ package com.mooncell
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.Spring
@@ -133,8 +135,10 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
     val pressed by interaction.collectIsPressedAsState()
     val options=LocalChromeOptions.current
     val scale by animateFloatAsState(if(pressed&&uiMotion(options)>0)0.985f else 1f,if(uiMotion(options)==100)spring(stiffness=Spring.StiffnessHigh) else tween(uiDuration(120,options)),label="row press")
+    val iconRadius by animateDpAsState(if(pressed&&enabled&&uiMotion(options)>0)10.dp else 16.dp,if(uiMotion(options)==100)spring(dampingRatio=Spring.DampingRatioNoBouncy,stiffness=Spring.StiffnessHigh)else tween(uiDuration(140,options)),label="row shape")
+    val iconColor by animateColorAsState(if(pressed&&enabled)MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,tween(uiDuration(130,options)),label="row tone")
     Row(Modifier.fillMaxWidth().graphicsLayer{scaleX=scale;scaleY=scale}.then(if(onLongClick==null)Modifier.clickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onClick=onClick) else Modifier.combinedClickable(interactionSource=interaction,indication=LocalIndication.current,enabled=enabled,onLongClickLabel="Profile options",onLongClick=onLongClick,onClick=onClick)).padding(horizontal=14.dp,vertical=when(options.ui("density")){"compact"->6.dp;"spacious"->15.dp;else->10.dp}),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)){
-        Surface(shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.secondaryContainer){
+        Surface(shape=RoundedCornerShape(iconRadius),color=iconColor){
             Box(Modifier.size(39.dp),contentAlignment=Alignment.Center){Icon(chromeIcon(icon),null,Modifier.size(21.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)}
         }
         Column(Modifier.weight(1f)){
@@ -160,8 +164,10 @@ internal fun chromeIcon(name:String):ImageVector=when(name){
     val pressed by interaction.collectIsPressedAsState()
     val options=LocalChromeOptions.current
     val scale by animateFloatAsState(if(pressed&&uiMotion(options)>0)0.94f else 1f,if(uiMotion(options)==100)spring(stiffness=Spring.StiffnessHigh) else tween(uiDuration(120,options)),label="shortcut press")
+    val tileRadius by animateDpAsState(if(pressed&&uiMotion(options)>0) (uiRadius(options)*.58f).coerceAtLeast(4.dp) else uiRadius(options),if(uiMotion(options)==100)spring(dampingRatio=Spring.DampingRatioNoBouncy,stiffness=Spring.StiffnessHigh)else tween(uiDuration(140,options)),label="shortcut shape")
+    val tileColor by animateColorAsState(if(pressed)MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,tween(uiDuration(130,options)),label="shortcut tone")
     Column(modifier.graphicsLayer{scaleX=scale;scaleY=scale}.clickable(interactionSource=interaction,indication=LocalIndication.current,onClick=onClick).padding(vertical=8.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(8.dp)){
-        Surface(Modifier.size(when(options.ui("shortcut_size")){"small"->44.dp;"large"->72.dp;else->58.dp}),shape=RoundedCornerShape(uiRadius(options)),color=MaterialTheme.colorScheme.secondaryContainer){
+        Surface(Modifier.size(when(options.ui("shortcut_size")){"small"->44.dp;"large"->72.dp;else->58.dp}),shape=RoundedCornerShape(tileRadius),color=tileColor){
             Box(contentAlignment=Alignment.Center){
                 if(mark=="+"||mark=="bookmarks")Icon(chromeIcon(if(mark=="+")"add" else mark),null,Modifier.size(26.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)
                 else Text(mark.take(2).uppercase(),style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold,color=MaterialTheme.colorScheme.onSecondaryContainer)

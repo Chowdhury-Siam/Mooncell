@@ -12,3 +12,9 @@ artifacts/
 *.p12
 *.pfx
 .ci-native/
+linux/payload/
+linux/build/
+linux/repo/
+.flatpak-builder/
+linux/.flatpak-builder/
+__pycache__/

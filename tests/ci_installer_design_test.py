@@ -7,6 +7,7 @@ ROOT=Path(__file__).resolve().parents[1]
 INSTALLER=ROOT/'windows/installer'
 SOURCE=(INSTALLER/'NativeBrowser.iss').read_text()
 WORKFLOW=(ROOT/'.github/workflows/build.yml').read_text()
+BUILDER=(ROOT/'scripts/build-windows-installer.ps1').read_text()
 
 class InstallerDesign(unittest.TestCase):
     def test_branded_high_dpi_assets_and_system_theme(self):
@@ -30,6 +31,19 @@ class InstallerDesign(unittest.TestCase):
         self.assertIn('CurInstallProgressChanged(CurProgress, MaxProgress: Integer)',SOURCE)
         self.assertIn('Int64(CurProgress) * 100',SOURCE)
         self.assertIn('if WizardSilent then Exit;',SOURCE)
+    def test_compiler_discovery_accepts_newer_and_both_install_architectures(self):
+        self.assertIn("$minimumVersion = [version]'6.6.1'",BUILDER)
+        self.assertIn('Get-Command ISCC.exe -CommandType Application -All',BUILDER)
+        self.assertIn('$env:ProgramFiles',BUILDER)
+        self.assertIn('${env:ProgramFiles(x86)}',BUILDER)
+        self.assertIn('$env:ProgramW6432',BUILDER)
+        self.assertIn('WOW6432Node',BUILDER)
+        self.assertIn('InstallLocation',BUILDER)
+        self.assertIn('$_.Version -ge $minimumVersion',BUILDER)
+        self.assertIn('Sort-Object Version -Descending',BUILDER)
+        self.assertIn('if (-not $compiler)',BUILDER)
+        self.assertNotIn('choco upgrade innosetup --allow-downgrade',BUILDER)
+
     def test_updates_and_existing_data(self):
         self.assertIn('AppId={{65E4C996-32FF-40D0-BC28-57C93A1B7083}',SOURCE)
         self.assertIn('UsePreviousAppDir=yes',SOURCE)
@@ -37,7 +51,9 @@ class InstallerDesign(unittest.TestCase):
         self.assertIn('skipifnotsilent; Check: IsInAppUpdate',SOURCE)
         self.assertNotIn('[UninstallDelete]',SOURCE)
         self.assertNotIn('[InstallDelete]',SOURCE)
-        self.assertIn('choco upgrade innosetup --version=6.6.1',WORKFLOW)
+        self.assertIn('run: ./scripts/build-windows-installer.ps1',WORKFLOW)
+        self.assertIn('choco upgrade innosetup --no-progress -y',BUILDER)
+        self.assertNotIn('choco upgrade innosetup --version=',BUILDER)
         self.assertIn('Installer did not retain the previous custom installation path',WORKFLOW)
         self.assertIn('Installer modified existing browser data',WORKFLOW)
         self.assertIn('windows-repair.log',WORKFLOW)

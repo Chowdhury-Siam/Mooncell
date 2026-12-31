@@ -16,15 +16,17 @@ from publish_cache import manifest
 
 class ChangeSelection(unittest.TestCase):
     def test_platforms(self):
-        self.assertEqual(select(["android/app/src/main/java/foo.kt"]), (True, False))
-        self.assertEqual(select(["windows/NativeBrowser/BrowserWindow.cs"]), (False, True))
-        self.assertEqual(select(["android/app/src/main/assets/blocker/element-picker.js"]), (True, True))
-        self.assertEqual(select(["core/src/lib.rs"]), (True, True))
-        self.assertEqual(select([".github/workflows/build.yml"]), (True, True))
-        self.assertEqual(select(["new-build-config"]), (True, True))
-        self.assertEqual(select(["docs/TESTING.md", "README.md"]), (False, False))
-        self.assertEqual(select(["README.md"], full=True), (True, True))
-        self.assertEqual(select(None), (True, True))
+        self.assertEqual(select(["android/app/src/main/java/foo.kt"]), (True, False, False))
+        self.assertEqual(select(["windows/NativeBrowser/BrowserWindow.cs"]), (False, True, False))
+        self.assertEqual(select(["android/app/src/main/assets/blocker/element-picker.js"]), (True, True, False))
+        self.assertEqual(select(["core/src/lib.rs"]), (True, True, True))
+        self.assertEqual(select([".github/workflows/build.yml"]), (True, True, True))
+        self.assertEqual(select(["linux/mooncell.py"]), (False, False, True))
+        self.assertEqual(select(["windows/NativeBrowser/Assets/Mooncell.png"]), (False, True, True))
+        self.assertEqual(select(["new-build-config"]), (True, True, True))
+        self.assertEqual(select(["docs/TESTING.md", "README.md"]), (False, False, False))
+        self.assertEqual(select(["README.md"], full=True), (True, True, True))
+        self.assertEqual(select(None), (True, True, True))
     def test_missing_base(self):
         self.assertIsNone(changed_paths("push", {"before": "0"*40}, "tip"))
 

@@ -92,38 +92,38 @@ The verified permanently signed Android APK is mandatory for stable publication.
 
 See [CI optimization](CI_OPTIMIZATION.md) for cache behavior, optional encrypted Gradle configuration caching, platform change detection and cold/warm timing comparisons. Main/tag/manual builds retain all release artifacts and verification steps.
 
-## In-app updates (v0.8.25+)
+## In-app updates (v0.8.32)
 
-Open Settings → App updates to check the official public
-`Chowdhury-Siam/Mooncell` GitHub repository. The browser requests only the
-latest stable release metadata and, on user action, the official platform
-installer. No updater account, token or background service is needed. The
-installer must have GitHub's SHA-256 asset digest and match the advertised size.
-If the project is published under another owner/repository, the updater
-repository constants in both native implementations must be updated before building.
+Settings → App updates checks the official public `Chowdhury-Siam/Mooncell`
+repository. CI publishes `Mooncell-update.json` with exact final installer
+sizes, SHA-256 hashes and release notes. The direct latest-release asset URL
+avoids the API rate limit; the GitHub releases API is a fallback for older
+releases. No updater account or token is required. Forks must update the
+repository constants in all three frontends and scripts/update_manifest.py.
 
-Android requires the permanent signing key already used for the installed
-application. The updater checks the APK package, signer and strictly increasing
-version code, then opens Android's interactive package installer. On first use,
-Android may require permission to install apps from Mooncell; return to App
-updates after enabling the permission. Debug APKs signed with a different
-certificate cannot install official updates in-place. Do not uninstall just to
-bypass a signature mismatch.
+Downloads retry transient failures and preserve interrupted transfers for
+resumption. If a server ignores a Range request, the transfer restarts safely.
+A verified cached installer can be reused without another transfer. The
+updater downloads only newer stable versions from the official repository.
 
-Windows starts the official versioned Inno Setup installer only after its
-download passes digest and size validation and the user selects Install update.
-Windows Setup remains interactive, retains its normal checks and uses the
-existing installation directory for an installed copy. The portable ZIP is not
-an updater. Optional Authenticode signing in CI remains unchanged; Windows
-installer trust ultimately depends on the official release repository and
-Windows security policy.
+Android verifies size, SHA-256, package name, version code and signing identity.
+Allow installation from Mooncell when prompted; Android still requires user
+confirmation in its package installer. If app lock intervenes, unlock and
+reopen App updates; the verified APK remains available. Debug or differently
+signed APKs cannot update in place.
 
-Regular session data stays in the existing app-data location; private tabs
-are not restored. Close the updater page to cancel a download. Updates are
-checked when the page opens or Check for updates is pressed, never via an
-unrequested background service. Downloaded installers are staged in dedicated
-cache/temporary locations; stale updater downloads are cleaned on subsequent
-downloads. Older published releases are never replaced.
+Windows verifies the official installer before starting it. Registered
+installations use their existing directory, silent setup after user consent,
+normal Windows security checks, and relaunch after successful installation.
+Portable installations use interactive setup. Authenticode signing remains
+optional, and Windows security policy still applies.
+
+Linux checks and downloads the verified Flatpak to Downloads. The host
+software manager or `flatpak install --user <bundle>` performs installation.
+The sandbox does not bypass host installation permissions.
+
+Regular browser data stays in its existing location; private tabs are not
+restored. Updates do not modify existing published releases.
 
 ### Installation folder branding (v0.8.27+)
 

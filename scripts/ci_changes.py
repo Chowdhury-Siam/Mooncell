@@ -7,8 +7,8 @@ from pathlib import Path
 
 def select(paths, full=False):
     if full or paths is None:
-        return True, True
-    android = windows = False
+        return True, True, True
+    android = windows = linux = False
     for path in paths:
         if path.startswith(("docs/", "sync-worker/")) or path == "README.md":
             continue
@@ -17,16 +17,21 @@ def select(paths, full=False):
             # Windows publishes this shared JavaScript asset.
             if path == "android/app/src/main/assets/blocker/element-picker.js":
                 windows = True
+            elif path == "android/app/src/main/assets/blocker/hosts.json":
+                windows = linux = True
         elif path.startswith("windows/"):
             windows = True
+            if path == "windows/NativeBrowser/Assets/Mooncell.png":linux = True
+        elif path.startswith("linux/"):
+            linux = True
         elif path == "tests/android_profile_switch.py":
             android = True
         elif path.startswith("tests/WindowsFilters/"):
             windows = True
         else:
             # Core, CI, scripts, or an unknown path may affect either build.
-            return True, True
-    return android, windows
+            return True, True, True
+    return android, windows, linux
 
 
 def changed_paths(event, data, head):
@@ -53,11 +58,11 @@ def main():
     default = data.get("repository", {}).get("default_branch", "main")
     full = (event == "workflow_dispatch" or ref in ("refs/heads/main", f"refs/heads/{default}")
             or ref.startswith("refs/tags/"))
-    android, windows = select(None if full else changed_paths(event, data, os.environ["GITHUB_SHA"]), full)
+    android, windows, linux = select(None if full else changed_paths(event, data, os.environ["GITHUB_SHA"]), full)
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        for key, value in (("android", android), ("windows", windows)):
+        for key, value in (("android", android), ("windows", windows), ("linux", linux)):
             print(f"{key}={str(value).lower()}", file=out)
-    print(f"Core tests: always; Android: {android}; Windows: {windows}; complete build: {full}")
+    print(f"Core tests: always; Android: {android}; Windows: {windows}; Linux: {linux}; complete build: {full}")
 
 
 if __name__ == "__main__":

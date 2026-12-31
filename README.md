@@ -1,11 +1,33 @@
-# Mooncell v0.8.30
+# Mooncell v0.8.33
 
-Lightweight native browser for Android and Windows. Shared Rust/SQLite core; Android package `com.mooncell`.
+Lightweight native browser for Android, Windows and Linux. Shared Rust/SQLite core; Android package `com.mooncell`.
 
 | Platform | UI | Engine |
 |---|---|---|
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
+| Linux x64 | GTK 4 / Python | WebKitGTK 6.0 |
+
+## v0.8.33 — Downloads, password manager and organized workspace
+
+- Keep a bounded rolling window of validated public download ranges, reducing batch-boundary stalls; fall back to continuous validated resume, with transient retries. Speed estimates use a time-weighted average and progress writes are throttled. Network/server throughput still varies.
+- Regular Android downloads publish automatically into system Downloads using MediaStore (legacy storage permission on Android 8/9). Windows uses the system known Downloads folder without save pickers; Linux uses the XDG Downloads directory. Duplicate names are handled without overwriting. A completed file remains available in Mooncell if the public destination fails. Existing downloads and temporary Android private files are retained under their original rules. Public MediaStore downloads remain eligible for the existing optional 12 MiB encrypted file backup.
+- Settings groups browsing, tools, privacy/passwords, personal data and app information. Download settings are separate from the download queue. Start pages use native profile-aware layouts with useful quick actions and retained customization. Android rows and shortcut tiles morph their shape and tone on press; Windows shared chrome uses interruptible press transitions and honors motion preferences. Linux honors GTK animation preferences.
+- Android provides Proton Pass system-autofill setup; Windows provides official Chrome installation and profile-scoped Proton Pass import guidance. WebView2 compatibility is not guaranteed; Linux offers the Proton Pass web vault. No Proton credentials are handled by Mooncell. Hotspot Shield is not bundled because Android WebView cannot run its browser extension.
+
+## v0.8.32 — Reliable in-app updates
+
+- Stable release metadata is generated from the final signed APK, Windows installer and Linux Flatpak; direct metadata downloads avoid GitHub API rate limits, with API fallback for older releases.
+- Interrupted installer transfers resume, retry transient failures and reuse verified downloads. Size and SHA-256 checks precede installation; Android additionally verifies package, version code and signing identity.
+- Android and Windows show progress, pause/resume and retry actions. Android proceeds to the system installer after unknown-source permission is granted when the app is unlocked.
+- Installed Windows copies use the existing installation directory, close for setup and reopen on successful in-app installation. Portable copies retain interactive setup.
+- Linux can check and download verified Flatpak updates in Settings; installation uses the host software manager or Flatpak command.
+
+## v0.8.31 — Organized menus and Linux x64
+
+- Main browser menu contains quick actions, new/private tabs, Settings, optional lock and Page tools. Backup & Restore (including remote backup), extensions and filter subscriptions remain in Settings. Existing menu presets migrate without losing other customizations.
+- Windows dialogs no longer constrain their full-window popup root; native centered placement is retained.
+- Introduces a Linux x64 Flatpak using GTK 4 and WebKitGTK with the shared Rust core. See [Linux support and limitations](docs/LINUX.md). The release workflow publishes the Linux bundle alongside Android and Windows.
 
 ## v0.8.30 — Windows build fix
 

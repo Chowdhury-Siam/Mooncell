@@ -25,6 +25,7 @@ jobs:
     outputs:
       android: ${{ steps.select.outputs.android }}
       windows: ${{ steps.select.outputs.windows }}
+      linux: ${{ steps.select.outputs.linux }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -430,9 +431,34 @@ jobs:
         shell: bash
         run: |
           echo "Cache mode: ${{ env.CI_COLD == 'true' && 'cold' || 'normal' }}. Compare step timings with scripts/compare_ci.py." >> "$GITHUB_STEP_SUMMARY"
+  linux:
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-core
+        with:
+          target: x86_64-unknown-linux-gnu
+          cold: ${{ env.CI_COLD }}
+      - name: Install Flatpak tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder xvfb dbus-x11
+      - name: Build Linux x64 Flatpak
+        run: bash scripts/build-linux-flatpak.sh
+      - name: Launch packaged Linux browser
+        run: xvfb-run -a dbus-run-session -- flatpak run --user --socket=x11 com.mooncell.Mooncell --smoke-test
+        timeout-minutes: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mooncell-Linux-x64
+          compression-level: 0
+          path: artifacts/linux/Mooncell-linux-x64.flatpak
+          if-no-files-found: error
   release:
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [core, android, windows]
+    needs: [core, android, windows, linux]
     runs-on: ubuntu-latest
     concurrency:
       group: mooncell-stable-release
@@ -450,7 +476,7 @@ jobs:
         if: steps.plan.outputs.publish == 'true'
         with:
           path: release-artifacts
-          pattern: '{Mooncell-Android-arm64-release,Mooncell-Windows-installer,Mooncell-Windows-x64}'
+          pattern: '{Mooncell-Android-arm64-release,Mooncell-Windows-installer,Mooncell-Windows-x64,Mooncell-Linux-x64}'
       - name: Prepare release files
         if: steps.plan.outputs.publish == 'true'
         run: |
@@ -464,7 +490,10 @@ jobs:
           cp "$android_release/app-release.apk" dist/Mooncell-Android-arm64-release.apk
           cp "$android_release/signing-sha256.txt" dist/Mooncell-Android-signing-sha256.txt
           cp release-artifacts/Mooncell-Windows-installer/*.exe dist/
+          test -s release-artifacts/Mooncell-Linux-x64/Mooncell-linux-x64.flatpak
+          cp release-artifacts/Mooncell-Linux-x64/Mooncell-linux-x64.flatpak dist/
           (cd release-artifacts/Mooncell-Windows-x64 && zip -q -1 -r ../../dist/Mooncell-Windows-x64.zip .)
+          python3 scripts/update_manifest.py dist
       - name: Publish stable release
         if: steps.plan.outputs.publish == 'true'
         env:
@@ -478,7 +507,7 @@ jobs:
             --prerelease=false --draft=false
   benchmark:
     if: github.event_name == 'workflow_dispatch' && inputs.cache_mode == 'normal' && inputs.cold_run_id != ''
-    needs: [core, android, windows]
+    needs: [core, android, windows, linux]
     runs-on: ubuntu-latest
     permissions:
       actions: read

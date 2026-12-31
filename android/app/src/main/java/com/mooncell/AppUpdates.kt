@@ -7,12 +7,16 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.security.MessageDigest
@@ -20,6 +24,8 @@ import java.security.MessageDigest
 internal object AppUpdates {
     private const val repo = "Chowdhury-Siam/Mooncell"
     private const val api = "https://api.github.com/repos/$repo/releases/latest"
+    private const val manifest = "https://github.com/$repo/releases/latest/download/Mooncell-update.json"
+    private val downloadLock = Mutex()
     private const val assetName = "Mooncell-Android-arm64-release.apk"
     private const val maxApk = 512L * 1024 * 1024
     private val versionPattern = Regex("""(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})""")
@@ -58,7 +64,7 @@ internal object AppUpdates {
         return Release(version, json.optString("body").take(12000), url, size, digest.substring(7).lowercase())
     }
 
-    private fun open(url: String, metadata: Boolean): HttpURLConnection {
+    private fun open(url: String, metadata: Boolean, offset:Long=0): HttpURLConnection {
         var uri = URI(url)
         repeat(6) {
             val host = uri.host?.lowercase()
@@ -73,13 +79,19 @@ internal object AppUpdates {
             connection.readTimeout = 30000
             connection.setRequestProperty("User-Agent", "Mooncell-Updater")
             connection.setRequestProperty("Accept", if (metadata) "application/vnd.github+json" else "application/octet-stream")
+            connection.setRequestProperty("Accept-Encoding","identity")
+            if(offset>0)connection.setRequestProperty("Range","bytes=$offset-")
             try {
                 val status = connection.responseCode
                 if (status in listOf(301, 302, 303, 307, 308)) {
                     uri = uri.resolve(connection.getHeaderField("Location") ?: error("Missing update redirect"))
                     connection.disconnect()
                 } else {
-                    require(status == 200) { if (status == 403 || status == 429) "GitHub update check rate limited. Try again later." else "Update server returned HTTP $status" }
+                    if(status!=200 && !(offset>0&&status==206)){
+                        val message=if(status==403||status==429)"GitHub update server is rate limited. Try again later." else "Update server returned HTTP $status"
+                        if(status==408||status==429||status>=500||(!metadata&&status==403))throw IOException(message)
+                        error(message)
+                    }
                     return connection
                 }
             } catch (e: Exception) {
@@ -97,24 +109,37 @@ internal object AppUpdates {
 
     fun currentVersion(context: Context): String = installedInfo(context).versionName ?: error("Installed version unavailable")
 
-    suspend fun check(context: Context): Release? = withContext(Dispatchers.IO) {
-        require(Build.SUPPORTED_ABIS.contains("arm64-v8a")) { "Automatic updates are available for Android ARM64 only." }
-        val connection = open(api, true)
+    private suspend fun metadata(url:String,apiRequest:Boolean):JSONObject {
+        val connection=open(url,apiRequest)
         try {
-            val bytes = connection.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buffer = ByteArray(16384)
-                while (true) {
+            val bytes=connection.inputStream.use { input ->
+                val out=ByteArrayOutputStream();val buffer=ByteArray(16384)
+                while(true){
                     currentCoroutineContext().ensureActive()
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    require(out.size() + n <= 2 * 1024 * 1024) { "Update metadata too large" }
-                    out.write(buffer, 0, n)
+                    val n=input.read(buffer);if(n<0)break
+                    require(out.size()+n<=2*1024*1024){"Update metadata too large"}
+                    out.write(buffer,0,n)
                 }
                 out.toByteArray()
             }
-            parse(JSONObject(bytes.toString(Charsets.UTF_8)), currentVersion(context))
-        } finally { connection.disconnect() }
+            return JSONObject(bytes.toString(Charsets.UTF_8))
+        }finally{connection.disconnect()}
+    }
+    suspend fun check(context: Context): Release? = withContext(Dispatchers.IO) {
+        require(Build.SUPPORTED_ABIS.contains("arm64-v8a")) { "Automatic updates are available for Android ARM64 only." }
+        val installed=currentVersion(context)
+        // Official release asset avoids the anonymous REST API rate limit.
+        // Older releases without a manifest still use the existing GitHub API.
+        try{return@withContext parse(metadata(manifest,false),installed)}
+        catch(e:kotlinx.coroutines.CancellationException){throw e}
+        catch(_:Exception){}
+        var failure:Exception?=null
+        repeat(2){attempt->
+            try{return@withContext parse(metadata(api,true),installed)}
+            catch(e:kotlinx.coroutines.CancellationException){throw e}
+            catch(e:Exception){failure=e;if(attempt==0)delay(800)}
+        }
+        throw failure?:IOException("Could not check for updates")
     }
 
     @Suppress("DEPRECATION")
@@ -140,46 +165,83 @@ internal object AppUpdates {
         }
     }
 
-    suspend fun download(context: Context, release: Release, progress: (Long) -> Unit): File = withContext(Dispatchers.IO) {
-        require(newer(release.version, currentVersion(context))) { "This is not a newer version" }
-        val directory = File(context.cacheDir, "app-updates").apply { mkdirs() }
-        val target = File(directory, "Mooncell-${release.version}-${java.util.UUID.randomUUID()}.apk")
-        val partial = File.createTempFile("mooncell-", ".part", directory)
-        try {
-            val connection = open(release.url, false)
-            val hash = MessageDigest.getInstance("SHA-256")
-            var count = 0L
-            var lastReport = 0L
-            try {
-                connection.inputStream.use { input ->
-                    partial.outputStream().buffered().use { output ->
-                        val buffer = ByteArray(65536)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            count += n
-                            require(count <= release.size) { "Update exceeds expected size" }
-                            hash.update(buffer, 0, n)
-                            output.write(buffer, 0, n)
-                            if (count - lastReport >= 512 * 1024 || count == release.size) {
-                                lastReport = count
-                                withContext(Dispatchers.Main) { progress(count) }
+    private fun digestFile(file:File):String {
+        val hash=MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use{input->
+            val buffer=ByteArray(65536)
+            while(true){val n=input.read(buffer);if(n<0)break;hash.update(buffer,0,n)}
+        }
+        return hex(hash.digest())
+    }
+
+    private fun rangeMatches(value:String?,offset:Long,size:Long):Boolean {
+        val match=Regex("""bytes (\d+)-(\d+)/(\d+)""").matchEntire(value.orEmpty())?:return false
+        return match.groupValues[1].toLongOrNull()==offset&&match.groupValues[2].toLongOrNull()==size-1&&match.groupValues[3].toLongOrNull()==size
+    }
+
+    suspend fun download(context: Context, release: Release, progress: (Long) -> Unit): File = downloadLock.withLock {
+        withContext(Dispatchers.IO) {
+            require(newer(release.version,currentVersion(context))){"This is not a newer version"}
+            val directory=File(context.cacheDir,"app-updates").apply{mkdirs()}
+            val key="Mooncell-${release.version}-${release.digest}"
+            val target=File(directory,"$key.apk")
+            val partial=File(directory,"$key.part")
+            suspend fun report(bytes:Long){withContext(Dispatchers.Main){progress(bytes)}}
+            if(target.exists()){
+                if(target.length()==release.size&&digestFile(target)==release.digest){
+                    verifyPackage(context,target,release);report(release.size);return@withContext target
+                }
+                target.delete()
+            }
+            if(partial.length()>release.size)partial.delete()
+            var failure:IOException?=null
+            for(attempt in 0..3){
+                currentCoroutineContext().ensureActive()
+                if(partial.length()==release.size)break
+                try{
+                    var offset=partial.length()
+                    report(offset)
+                    val connection=open(release.url,false,offset)
+                    try{
+                        if(connection.responseCode==206){
+                            if(!rangeMatches(connection.getHeaderField("Content-Range"),offset,release.size)){
+                                partial.delete();throw IOException("Update server returned an invalid resume range")
+                            }
+                        }else if(offset>0){partial.delete();offset=0;report(0)}
+                        var count=offset;var lastReport=offset
+                        val remaining=release.size-offset
+                        val expected=connection.contentLengthLong
+                        if(expected>=0&&expected!=remaining)throw IOException("Update size changed on server")
+                        connection.inputStream.use{input->
+                            java.io.FileOutputStream(partial,offset>0).buffered().use{output->
+                                val buffer=ByteArray(65536)
+                                while(true){
+                                    currentCoroutineContext().ensureActive()
+                                    val n=input.read(buffer);if(n<0)break
+                                    count+=n
+                                    if(count>release.size)throw IOException("Update exceeds expected size")
+                                    output.write(buffer,0,n)
+                                    if(count-lastReport>=256*1024||count==release.size){lastReport=count;report(count)}
+                                }
                             }
                         }
-                    }
+                        if(count!=release.size)throw IOException("Download interrupted; retrying")
+                    }finally{connection.disconnect()}
+                    break
+                }catch(e:IOException){
+                    failure=e;if(partial.length()>release.size)partial.delete()
+                    if(attempt<3)delay(1000L*(1L shl attempt))
                 }
-            } finally { connection.disconnect() }
-            require(count == release.size && hex(hash.digest()) == release.digest) { "Update failed SHA-256 or size verification" }
-            // PackageManager expects an APK path; the OS installer independently
-            // rechecks the package and signer when installing.
+            }
+            if(partial.length()!=release.size)throw failure?:IOException("Download incomplete. Tap Install update to resume.")
+            if(digestFile(partial)!=release.digest){partial.delete();error("Update failed SHA-256 verification. Tap Install update to retry.")}
             currentCoroutineContext().ensureActive()
-            require(partial.renameTo(target)) { "Cannot prepare verified APK" }
-            try { verifyPackage(context, target, release) }
-            catch (e: Exception) { target.delete(); throw e }
-            directory.listFiles()?.filter { it != target && it.extension in setOf("apk", "part") && it.lastModified() < System.currentTimeMillis()-7L*24*60*60*1000 }?.forEach { it.delete() }
+            require(partial.renameTo(target)){"Cannot prepare verified APK"}
+            try{verifyPackage(context,target,release)}catch(e:Exception){target.delete();throw e}
+            directory.listFiles()?.filter{it!=target&&it!=partial&&it.extension in setOf("apk","part")&&it.lastModified()<System.currentTimeMillis()-7L*24*60*60*1000}?.forEach{it.delete()}
+            report(release.size)
             target
-        } finally { partial.delete() }
+        }
     }
 
     fun install(context: Context, file: File) {

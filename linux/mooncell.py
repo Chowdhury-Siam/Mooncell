@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 APP_ID = "com.mooncell.Mooncell"
-VERSION = "0.8.35"
+VERSION = "0.8.36"
 CORE = Path(os.environ.get("MOONCELL_CORE", Path(__file__).with_name("libbrowser_core.so")))
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "mooncell"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "mooncell"

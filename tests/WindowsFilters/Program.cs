@@ -101,6 +101,15 @@ Check(primary==42&&appearanceErrors==2,"working provider preserved");
 Check(!OptionalAppearance.Try(Unavailable,AppearanceFailure),"event unsubscribe failure does not escape");
 
 // Range batches must always be contiguous, bounded and honor a recovered offset.
+var downloadFixture=Path.Combine(Path.GetTempPath(),"mooncell-download-"+Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(downloadFixture);
+try{
+    string original=Path.Combine(downloadFixture,"sample.txt");File.WriteAllText(original,"original");
+    string stage=Path.Combine(downloadFixture,"staged.part");File.WriteAllText(stage,"new");
+    var result=DownloadFolder.Publish(stage,"sample.txt",downloadFixture);
+    Check(Path.GetFileName(result)=="sample (1).txt"&&File.ReadAllText(original)=="original"&&File.ReadAllText(result)=="new","public downloads avoid collisions");
+    Check(DownloadFolder.SafeName("CON.txt")=="_CON.txt","reserved Windows filename");
+}finally{Directory.Delete(downloadFixture,true);}
 var planned=DownloadRanges.Batch(17,10L*1024*1024+31);
 Check(planned.Count==4&&planned[0].Start==17&&planned.Zip(planned.Skip(1)).All(pair=>pair.First.End+1==pair.Second.Start),"bounded contiguous range batch");
 long completed=planned[^1].End+1;
@@ -135,6 +144,10 @@ AppUpdates.Release? ParseUpdate(string json, string version="0.8.25"){
 bool RejectUpdate(string json){
     try{ParseUpdate(json);return false;}catch(InvalidDataException){return true;}
 }
+Check(AppUpdates.ValidRange(new System.Net.Http.Headers.ContentRangeHeaderValue(20,99,100),20,100),"valid resumed update range");
+Check(!AppUpdates.ValidRange(new System.Net.Http.Headers.ContentRangeHeaderValue(21,99,100),20,100),"reject wrong resume offset");
+Check(!AppUpdates.ValidRange(new System.Net.Http.Headers.ContentRangeHeaderValue(20,98,99),20,100),"reject wrong update size");
+Check(!AppUpdates.ValidRange(null,20,100),"reject missing range");
 Check(AppUpdates.Newer("0.10.0","0.9.99"),"numeric update version ordering");
 Check(ParseUpdate(updateJson)?.Version=="0.8.30","official Windows stable installer selected");
 Check(ParseUpdate(updateJson,"0.8.30")==null&&ParseUpdate(updateJson,"0.9.0")==null,"no equal-version update or downgrade");

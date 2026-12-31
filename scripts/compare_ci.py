@@ -32,7 +32,7 @@ def compare(cold, warm, running_warm=False):
     if cold["conclusion"] != "success" or (warm["conclusion"] != "success" and not (running_warm and not warm["conclusion"])):
         raise ValueError("Both runs must have succeeded")
     cj, wj = ({j["name"]: j for j in run["jobs"]} for run in (cold, warm))
-    for name in ("core", "android", "windows"):
+    for name in ("core", "android", "windows", "linux") if "linux" in cj or "linux" in wj else ("core", "android", "windows"):
         if name not in cj or name not in wj or any(j[name].get("conclusion") != "success" for j in (cj, wj)):
             raise ValueError(f"Both runs must contain a successful {name} job")
         yield (name, duration(cj[name]), duration(wj[name]))

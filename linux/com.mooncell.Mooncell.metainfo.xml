@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.mooncell.Mooncell</id>
+  <name>Mooncell</name>
+  <summary>Lightweight multi-profile web browser</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <description><p>Browse with isolated profiles, a global tab strip, bookmarks and encrypted portable browser backups.</p></description>
+  <launchable type="desktop-id">com.mooncell.Mooncell.desktop</launchable>
+  <url type="homepage">https://github.com/Chowdhury-Siam/Mooncell</url>
+  <releases><release version="0.8.33" date="2026-12-31"/></releases>
+  <content_rating type="oars-1.1"/>
+</component>

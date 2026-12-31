@@ -18,8 +18,10 @@ def read_tag(root=ROOT):
     android = re.search(r'versionName\s*=\s*"([^"]+)"', (root / "android/app/build.gradle.kts").read_text())
     windows = ET.parse(root / "windows/NativeBrowser/NativeBrowser.csproj").findtext(".//Version")
     installer = re.search(r'^#define AppVersion "([^"]+)"', (root / "windows/installer/NativeBrowser.iss").read_text(), re.M)
-    if not android or not installer or any(v != version for v in (android.group(1), windows, installer.group(1))):
-        raise ValueError("Android, Windows, installer and Rust versions must match")
+    linux = re.search(r'^VERSION = "([^"]+)"', (root / "linux/mooncell.py").read_text(), re.M)
+    appstream = ET.parse(root / "linux/com.mooncell.Mooncell.metainfo.xml").find("./releases/release")
+    if not android or not installer or not linux or appstream is None or any(v != version for v in (android.group(1), windows, installer.group(1), linux.group(1), appstream.get("version"))):
+        raise ValueError("Android, Windows, Linux, installer and Rust versions must match")
     return f"v{version}"
 
 

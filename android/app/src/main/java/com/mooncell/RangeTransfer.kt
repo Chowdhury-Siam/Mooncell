@@ -38,17 +38,21 @@ internal object RangeTransfer {
     }
     fun download(url:URL,etag:String,total:Long,offset:Long,output:OutputStream,connections:Int,stopped:()->Boolean,committed:(Long)->Unit){
         require(url.protocol=="https"&&url.userInfo==null&&etag.startsWith('"')&&etag.endsWith('"')&&offset in 0..total)
-        var position=offset
-        while(position<total&&!stopped()){
-            val futures=batch(position,total,connections).map{range->pool.submit(Callable{fetch(url,etag,total,range.first,range.last,stopped)})}
-            try{
-                for(future in futures){
-                    if(stopped())break
-                    val bytes=future.get()
-                    if(stopped())break
-                    output.write(bytes);position+=bytes.size;committed(position)
-                }
-            }finally{futures.forEach{if(!it.isDone)it.cancel(true)}}
+        var position=offset;var scheduled=offset
+        val pending=java.util.ArrayDeque<java.util.concurrent.Future<ByteArray>>()
+        fun schedule(){
+            if(scheduled>=total||stopped())return
+            val start=scheduled;val end=start+minOf(CHUNK,total-start)-1;scheduled=end+1
+            pending.addLast(pool.submit(Callable{fetch(url,etag,total,start,end,stopped)}))
         }
+        try{
+            repeat(connections.coerceIn(1,4)){schedule()}
+            while(pending.isNotEmpty()&&!stopped()){
+                val bytes=pending.first.get()
+                if(stopped())break
+                output.write(bytes);position+=bytes.size;pending.removeFirst()
+                schedule();committed(position)
+            }
+        }finally{pending.forEach{if(!it.isDone)it.cancel(true)}}
     }
 }

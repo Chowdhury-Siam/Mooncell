@@ -31,18 +31,28 @@ class InstallerDesign(unittest.TestCase):
         self.assertIn('CurInstallProgressChanged(CurProgress, MaxProgress: Integer)',SOURCE)
         self.assertIn('Int64(CurProgress) * 100',SOURCE)
         self.assertIn('if WizardSilent then Exit;',SOURCE)
-    def test_compiler_discovery_accepts_newer_and_both_install_architectures(self):
-        self.assertIn("$minimumVersion = [version]'6.6.1'",BUILDER)
+    def test_compiler_discovery_prefers_real_binary_and_both_install_architectures(self):
         self.assertIn('Get-Command ISCC.exe -CommandType Application -All',BUILDER)
         self.assertIn('$env:ProgramFiles',BUILDER)
         self.assertIn('${env:ProgramFiles(x86)}',BUILDER)
         self.assertIn('$env:ProgramW6432',BUILDER)
         self.assertIn('WOW6432Node',BUILDER)
         self.assertIn('InstallLocation',BUILDER)
-        self.assertIn('$_.Version -ge $minimumVersion',BUILDER)
-        self.assertIn('Sort-Object Version -Descending',BUILDER)
+        self.assertIn('Test-Path -LiteralPath $path -PathType Leaf',BUILDER)
+        self.assertIn('return $path',BUILDER)
+        self.assertLess(BUILDER.index('foreach ($root'),BUILDER.index('Get-Command ISCC.exe'))
+        self.assertIn('Select-Object -Unique',BUILDER)
         self.assertIn('if (-not $compiler)',BUILDER)
         self.assertNotIn('choco upgrade innosetup --allow-downgrade',BUILDER)
+
+    def test_zero_version_metadata_does_not_trigger_chocolatey(self):
+        # Regression: both the real compiler and its shim reported 0.0.0.0.
+        self.assertNotIn('.VersionInfo',BUILDER)
+        self.assertNotIn('Get-InnoCompilerVersion',BUILDER)
+        self.assertNotIn('[version]',BUILDER)
+        self.assertIn('& $compiler $installer',BUILDER)
+        self.assertIn('if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',BUILDER)
+        self.assertLess(BUILDER.index('if (-not $compiler)'),BUILDER.index('choco upgrade innosetup'))
 
     def test_updates_and_existing_data(self):
         self.assertIn('AppId={{65E4C996-32FF-40D0-BC28-57C93A1B7083}',SOURCE)

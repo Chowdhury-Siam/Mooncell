@@ -59,7 +59,17 @@ fn snapshot(db:&Connection,req:&Value)->Result<Value>{
         let mut stmt=tx.prepare("SELECT id,path FROM downloads WHERE status='Completed'")?;
         let records=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut found=Vec::new();let mut used=0;let mut missing=0;
+        let supplemental=req.get("download_content_files").and_then(Value::as_array);
+        let content:HashMap<i64,&str>=supplemental.into_iter().flatten().filter_map(|row|Some((row[0].as_i64()?,row[1].as_str()?))).collect();
         for (id,path) in records {
+            if path.starts_with("content://media/"){
+                if let Some(encoded)=content.get(&id){
+                    let data=STANDARD.decode(encoded)?;
+                    used+=data.len();if used>FILE_MAX{return Err("Downloaded files exceed the backup limit".into())}
+                    found.push(json!([id,encoded]));
+                }else{missing+=1;}
+                continue
+            }
             let Ok(meta)=fs::symlink_metadata(&path) else {missing+=1;continue};
             if !meta.is_file(){missing+=1;continue}
             if meta.len()>((FILE_MAX-used) as u64){return Err("Downloaded files exceed the 12 MiB portable-file limit; deselect files".into())}
@@ -261,6 +271,19 @@ mod tests{
         assert_eq!(dst.query_row("SELECT COUNT(*) FROM profiles",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         assert_eq!(dst.query_row("SELECT name FROM profiles",[],|r|r.get::<_,String>(0)).unwrap(),"My profile");
         drop(dst);fs::remove_dir_all(base).unwrap();
+    }
+    #[test] fn android_content_downloads_are_portable(){
+        let src=super::super::open(":memory:").unwrap();
+        src.execute("INSERT INTO downloads(profile,name,path,status,received,total) VALUES(1,'test.txt','content://media/external_primary/downloads/42','Completed',3,3)",[]).unwrap();
+        let id=src.last_insert_rowid();
+        let encoded=STANDARD.encode(b"abc");
+        let req=json!({"sections":["downloads","files"],"download_content_files":[[id,encoded]]});
+        let snap=snapshot(&src,&req).unwrap();
+        assert_eq!(snap["files"][0][0],id);
+        assert_eq!(snap["files"][0][1],STANDARD.encode(b"abc"));
+        assert_eq!(snap["missing_files"],0);
+        let missing=snapshot(&src,&json!({"sections":["downloads","files"]})).unwrap();
+        assert_eq!(missing["missing_files"],1);
     }
     #[test] fn profile_order_roundtrip(){
         let src=super::super::open(":memory:").unwrap();

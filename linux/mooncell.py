@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 APP_ID = "com.mooncell.Mooncell"
-VERSION = "0.8.33"
+VERSION = "0.8.35"
 CORE = Path(os.environ.get("MOONCELL_CORE", Path(__file__).with_name("libbrowser_core.so")))
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "mooncell"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "mooncell"
@@ -599,8 +599,31 @@ class Browser(Gtk.Application):
 
     def download_list(self):
         if self.active["id"]<0:return self.message("Private downloads","Download history is not saved for private tabs.")
-        rows=self.core.call("downloads",profile=self.active["profile"])
-        self.rows_dialog("Downloads",[(r["name"]+" · "+r["status"],lambda r=r:self.message(r["name"],r["path"])) for r in rows])
+        owner=self.active["profile"]
+        box=self.vertical()
+        scroll=Gtk.ScrolledWindow(min_content_height=120,max_content_height=480,propagate_natural_height=True,hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(box)
+        dialog=self.dialog("Downloads",scroll)
+        rows=self.core.call("downloads",profile=owner)
+        if not rows:box.append(Gtk.Label(label="No downloads"))
+        for row in rows:
+            line=Gtk.Box(spacing=8)
+            details=self.button(row["name"]+" · "+row["status"],lambda r=row:self.message(r["name"],r["path"]))
+            details.set_hexpand(True);line.append(details)
+            if row["status"]=="Completed" and row["path"]:
+                def confirm(r=row):
+                    warning=Gtk.Label(label="Permanently delete "+r["name"]+" from this device and remove its record? This cannot be undone.\n"+r["path"],wrap=True)
+                    def remove():
+                        self.core.call("download_delete_file",profile=owner,id=r["id"],path=r["path"])
+                        dialog.destroy();self.download_list()
+                    prompt=self.dialog("Delete download?",warning,remove,"Delete permanently")
+                    prompt.set_transient_for(dialog)
+                    button=prompt.get_widget_for_response(Gtk.ResponseType.OK)
+                    if button:
+                        button.remove_css_class("suggested-action");button.add_css_class("destructive-action")
+                button=self.button("Delete",confirm);button.add_css_class("destructive-action");line.append(button)
+            box.append(line)
+
 
 
 if __name__=="__main__":

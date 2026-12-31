@@ -396,18 +396,14 @@
   {
     "group": "Menu & gestures",
     "key": "menu_actions",
-    "label": "Menu actions",
+    "label": "Menu and page tools order",
     "kind": "order",
-    "default": "new_tab,private_tab,bookmark,tab_meta,extensions,backup,remote,subscriptions,site_block,settings,lock",
+    "default": "new_tab,private_tab,bookmark,tab_meta,site_block,settings,lock",
     "choices": [
       "new_tab",
       "private_tab",
       "bookmark",
       "tab_meta",
-      "extensions",
-      "backup",
-      "remote",
-      "subscriptions",
       "site_block",
       "settings",
       "lock"

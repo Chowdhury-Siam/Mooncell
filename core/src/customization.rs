@@ -41,8 +41,10 @@ fn normalized(v:&Value)->Result<Value>{
     for (key,value) in map {
         let field=fields.iter().find(|x|x["key"].as_str()==Some(key.as_str())).ok_or("Unknown customization field")?;
         let raw=value.as_str().ok_or("Customization values must be strings")?;
+        let migrated;
+        let raw=if key=="menu_actions"{migrated=raw.split(',').filter(|a|!matches!(*a,"extensions"|"backup"|"remote"|"subscriptions")).collect::<Vec<_>>().join(",");migrated.as_str()}else{raw};
         if !valid_field(field,raw){return Err(format!("Invalid customization: {key}").into())}
-        result.insert(key.clone(),value.clone());
+        result.insert(key.clone(),json!(raw));
     }
     let keys=["key_address","key_tab","key_close","key_reload"];
     let mut assigned=HashSet::new();
@@ -80,7 +82,8 @@ fn get(db:&Connection,p:i64)->Result<Value>{
     let inherit=read(db,p,INHERIT)?.as_deref()!=Some("false");
     let local=if read(db,p,LOCAL)?.is_some(){values(db,p,LOCAL)?}else{global.clone()};
     let effective=if inherit{global.clone()}else{local.clone()};
-    let presets=read(db,p,PRESETS)?.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(json!({}));
+    let mut presets=read(db,p,PRESETS)?.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(json!({}));
+    if let Some(map)=presets.as_object_mut(){for value in map.values_mut(){*value=normalized(value)?;}}
     let mut identities=Map::new();
     let mut stmt=db.prepare("SELECT id FROM profiles ORDER BY id")?;
     for id in stmt.query_map([],|r|r.get::<_,i64>(0))? {
@@ -147,5 +150,19 @@ mod tests{
         assert!(normalized(&json!({"wallpaper":"invalid"})).is_err());
         dispatch(&db,&json!({"op":"customization_inherit","profile":2,"inherit":true})).unwrap();
         assert_eq!(get(&db,2).unwrap()["effective"]["theme"],"amoled");
+    }
+}
+
+
+#[cfg(test)]
+mod organized_menu_tests {
+    use super::*;
+    #[test]
+    fn legacy_menu_order_migrates_without_losing_other_customizations() {
+        let old=json!({"menu_actions":"new_tab,extensions,backup,tab_meta,remote,subscriptions,settings,lock","font":"110"});
+        let migrated=normalized(&old).unwrap();
+        assert_eq!(migrated["menu_actions"],"new_tab,tab_meta,settings,lock");
+        assert_eq!(migrated["font"],"110");
+        assert!(valid_preference(GLOBAL,&old.to_string()));
     }
 }

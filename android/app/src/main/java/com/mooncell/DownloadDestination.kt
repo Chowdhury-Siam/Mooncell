@@ -56,6 +56,36 @@ internal object DownloadDestination {
         val uri=Uri.parse(path)
         return uri.takeIf{it.authority=="media"&&it.pathSegments.size==3&&it.pathSegments[1]=="downloads"&&it.pathSegments[2].toLongOrNull()!=null}
     }
+    /** Permanently delete the exact owned download, never recurse or delete by filename search. */
+    fun delete(context:Context,path:String,privateMode:Boolean=false){
+        val uri=contentUri(path)
+        if(uri!=null){
+            require(!privateMode){"Unexpected private download location"}
+            val resolver=context.contentResolver
+            val removed=resolver.delete(uri,null,null)
+            if(removed==0){
+                val absent=resolver.query(uri,arrayOf(MediaStore.Downloads._ID),null,null,null)?.use{!it.moveToFirst()}?:false
+                check(absent){"Could not delete file from Downloads"}
+            }
+            return
+        }
+        val requested=File(path)
+        require(requested.isAbsolute){"Download location unavailable"}
+        val file=requested.canonicalFile
+        val root=File(context.filesDir,if(privateMode)"downloads/private-sessions" else "downloads").canonicalFile
+        @Suppress("DEPRECATION")
+        val public=Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).canonicalFile
+        val privateRoot=File(context.filesDir,"downloads/private-sessions").canonicalFile
+        require((file.path.startsWith(root.path+File.separator)&&
+            (privateMode||!file.path.startsWith(privateRoot.path+File.separator)))||
+            (!privateMode&&file.parentFile==public)){"File is outside the download location"}
+        require(!java.nio.file.Files.isSymbolicLink(requested.toPath())){"Cannot delete symbolic links"}
+        try{
+            val attrs=java.nio.file.Files.readAttributes(file.toPath(),java.nio.file.attribute.BasicFileAttributes::class.java,java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            require(attrs.isRegularFile){"Only individual downloaded files can be deleted"}
+            java.nio.file.Files.deleteIfExists(file.toPath())
+        }catch(_:java.nio.file.NoSuchFileException){/* Already deleted externally. */}
+    }
     fun input(context:Context,path:String):InputStream {
         val uri=contentUri(path)
         if(uri!=null)return context.contentResolver.openInputStream(uri)?:error("Download not found")

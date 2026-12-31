@@ -1,5 +1,5 @@
 #define AppName "Mooncell"
-#define AppVersion "0.8.30"
+#define AppVersion "0.8.33"
 #ifndef PublishDir
   #define PublishDir "..\..\artifacts\windows"
 #endif
@@ -56,11 +56,17 @@ Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: none; ValueNam
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Mooncell"; ValueData: "Software\Clients\StartMenuInternet\NativeBrowser\Capabilities"; Flags: uninsdeletevalue
 [Run]
 Filename: "{app}\Mooncell.exe"; Description: "Launch Mooncell"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\Mooncell.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent; Check: IsInAppUpdate
 
 
 [Code]
 const
   WebView2Key = 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+
+function IsInAppUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:MOONCELLUPDATE|0}') = '1';
+end;
 
 function RuntimeAt(Root: Integer): Boolean;
 var

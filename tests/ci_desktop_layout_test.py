@@ -22,8 +22,8 @@ class DesktopLayoutContract(unittest.TestCase):
         self.assertIn("viewport.SizeChanged",overview)
         self.assertNotIn("MaxHeight=430",overview)
     def test_menu_adapts(self):
-        menu=BROWSER.split("private async Task Menu()",1)[1].split("private async Task Records(",1)[0]
-        self.assertIn("DesktopLayout.Columns(width,2,220,6)",menu)
+        menu=BROWSER.split("private async Task Menu(bool pageTools)",1)[1].split("private async Task Records(",1)[0]
+        self.assertIn("DesktopLayout.Columns(width,pageTools?1:2,200,6)",menu)
         self.assertIn("actionGrid.SizeChanged",menu)
         self.assertIn("UiOrder",menu)
         # WinUI Grid.SetRow and SetColumn require FrameworkElement, not UIElement.

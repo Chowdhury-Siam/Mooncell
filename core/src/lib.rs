@@ -152,6 +152,23 @@ fn downloads(db:&Connection,p:i64)->Result<Value>{
     let values=stmt.query_map([p],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"received":r.get::<_,i64>(4)?,"total":r.get::<_,i64>(5)?,"can_resume":r.get::<_,bool>(6)?,"source":r.get::<_,String>(7)?,"final_url":r.get::<_,String>(8)?,"mime":r.get::<_,String>(9)?,"server":r.get::<_,String>(10)?,"connections":r.get::<_,i64>(11)?,"limit_kib":r.get::<_,i64>(12)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!(values))
 }
+// Only a completed record belonging to the selected profile is eligible.
+fn completed_download_path(db:&Connection,profile:i64,id:i64,expected:&str)->Result<String>{
+    let path=db.query_row("SELECT path FROM downloads WHERE profile=? AND id=? AND status='Completed'",params![profile,id],|r|r.get::<_,String>(0)).optional()?.ok_or("Download is no longer completed")?;
+    if path.is_empty()||path!=expected{return Err("Download location changed or is unavailable".into())}
+    Ok(path)
+}
+fn delete_download_file(path:&str)->Result<()>{
+    let file=std::path::Path::new(path);
+    if !file.is_absolute(){return Err("Invalid local download path".into())}
+    match std::fs::symlink_metadata(file){
+        Ok(meta) if meta.is_file()=>std::fs::remove_file(file)?,
+        Ok(_)=>return Err("Only individual downloaded files can be deleted".into()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    Ok(())
+}
 fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
     let op = str_arg(v,"op")?;
     match op {
@@ -308,6 +325,21 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                     let v=db.query_row("SELECT r.url,r.etag,r.partial,d.path,d.total,d.name,COALESCE(x.mime,'') FROM download_resume r JOIN downloads d ON d.id=r.id LEFT JOIN download_details x ON d.id=x.id WHERE d.profile=? AND d.id=?",params![p,int_arg(v,"id")?],|r|Ok(json!({"url":r.get::<_,String>(0)?,"etag":r.get::<_,String>(1)?,"partial":r.get::<_,String>(2)?,"path":r.get::<_,String>(3)?,"total":r.get::<_,i64>(4)?,"name":r.get::<_,String>(5)?,"mime":r.get::<_,String>(6)?}))).optional()?;Ok(json!(v))
                 }
                 "download_resume_clear" => {db.execute("DELETE FROM download_resume WHERE id IN (SELECT id FROM downloads WHERE profile=? AND id=?)",params![p,int_arg(v,"id")?])?;Ok(json!(true))}
+                "download_completed_path" => Ok(json!(completed_download_path(db,p,int_arg(v,"id")?,str_arg(v,"path")?)?)),
+                // Android deletes content URIs through the platform first, then clears this exact record.
+                "download_remove_completed" => {
+                    let id=int_arg(v,"id")?;let path=str_arg(v,"path")?;
+                    let n=db.execute("DELETE FROM downloads WHERE profile=? AND id=? AND path=? AND status='Completed'",params![p,id,path])?;
+                    Ok(json!(n==1))
+                }
+                // Desktop removes the actual filesystem file first; failure retains history.
+                "download_delete_file" => {
+                    let id=int_arg(v,"id")?;let tx=db.unchecked_transaction()?;
+                    let path=completed_download_path(&tx,p,id,str_arg(v,"path")?)?;
+                    delete_download_file(&path)?;
+                    tx.execute("DELETE FROM downloads WHERE profile=? AND id=? AND path=? AND status='Completed'",params![p,id,path])?;
+                    tx.commit()?;Ok(json!(true))
+                }
                 "download_remove" => { db.execute("DELETE FROM downloads WHERE profile=? AND id=?",params![p,int_arg(v,"id")?])?;Ok(json!(true)) }
                 "downloads_recover" => { db.execute("UPDATE downloads SET status='Interrupted' WHERE profile=? AND status IN ('In progress','Queued')",[p])?;Ok(json!(true)) }
                 "export_backup" => backup::export(db,p,str_arg(v,"password")?),
@@ -549,6 +581,33 @@ mod tests {
         {let db=open(filename).unwrap();db.execute_batch("INSERT INTO tabs(profile,url,title) VALUES(1,'https://example.org/','Saved'); DROP TABLE app_lock; DROP INDEX history_profile_url; PRAGMA user_version=3;").unwrap();}
         {let db=open(filename).unwrap();assert_eq!(tabs(&db,1).unwrap()[0]["title"],"Saved");assert_eq!(app_lock::dispatch(&db,&json!({"op":"app_lock_status"})).unwrap(),false);}
         let _=std::fs::remove_file(path);
+    }
+    #[test] fn permanent_download_deletion_is_scoped_and_keeps_failed_records(){
+        let db=open(":memory:").unwrap();
+        let root=std::env::temp_dir().join(format!("mooncell-delete-{}",rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file=root.join("download.txt");let sibling=root.join("unrelated.txt");
+        std::fs::write(&file,b"download").unwrap();std::fs::write(&sibling,b"keep").unwrap();
+        let path=file.to_str().unwrap();
+        db.execute("INSERT INTO profiles(id,name) VALUES(2,'Work')",[]).unwrap();
+        db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(1,'download.txt',?,'Completed')",[path]).unwrap();
+        let id=db.last_insert_rowid();
+        let request=|profile,path:&str|json!({"op":"download_delete_file","profile":profile,"id":id,"path":path});
+        assert!(dispatch(&db,&request(2,path)).is_err());
+        assert!(dispatch(&db,&request(1,sibling.to_str().unwrap())).is_err());
+        assert!(file.exists()&&sibling.exists());
+        db.execute("UPDATE downloads SET status='In progress' WHERE id=?",[id]).unwrap();
+        assert!(dispatch(&db,&request(1,path)).is_err());assert!(file.exists());
+        db.execute("UPDATE downloads SET status='Completed' WHERE id=?",[id]).unwrap();
+        assert_eq!(dispatch(&db,&request(1,path)).unwrap(),true);
+        assert!(!file.exists()&&sibling.exists());
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM downloads WHERE id=?",[id],|r|r.get::<_,i64>(0)).unwrap(),0);
+        db.execute("INSERT INTO downloads(profile,name,path,status) VALUES(1,'folder',?,'Completed')",[root.to_str().unwrap()]).unwrap();
+        let dir_id=db.last_insert_rowid();
+        assert!(dispatch(&db,&json!({"op":"download_delete_file","profile":1,"id":dir_id,"path":root.to_str().unwrap()})).is_err());
+        assert!(sibling.exists());
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM downloads WHERE id=?",[dir_id],|r|r.get::<_,i64>(0)).unwrap(),1);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test] fn download_details_are_profile_scoped_and_v4_migration_is_additive(){
         let path=std::env::temp_dir().join(format!("mooncell-v4-download-{}.sqlite",rand::random::<u64>()));

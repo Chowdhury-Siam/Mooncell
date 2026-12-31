@@ -108,6 +108,12 @@ try{
     string stage=Path.Combine(downloadFixture,"staged.part");File.WriteAllText(stage,"new");
     var result=DownloadFolder.Publish(stage,"sample.txt",downloadFixture);
     Check(Path.GetFileName(result)=="sample (1).txt"&&File.ReadAllText(original)=="original"&&File.ReadAllText(result)=="new","public downloads avoid collisions");
+    DownloadFolder.DeleteCompletedFile(result);
+    Check(!File.Exists(result)&&File.ReadAllText(original)=="original","permanent delete removes only the selected file");
+    DownloadFolder.DeleteCompletedFile(result);
+    bool refusedDirectory=false;
+    try{DownloadFolder.DeleteCompletedFile(downloadFixture);}catch(IOException){refusedDirectory=true;}
+    Check(refusedDirectory&&Directory.Exists(downloadFixture),"permanent delete refuses directories");
     Check(DownloadFolder.SafeName("CON.txt")=="_CON.txt","reserved Windows filename");
 }finally{Directory.Delete(downloadFixture,true);}
 var planned=DownloadRanges.Batch(17,10L*1024*1024+31);
@@ -177,6 +183,12 @@ for(int attempt=0;attempt<10&&!decision.HasValue;attempt++)
 Check(decision==false,"filter worker maintains separate profile identity");
 BlockingWorker.Clear(777);BlockingWorker.Clear(778);
 
+
+// Reorder using global IDs, including tabs hidden by a profile filter.
+var workspaceOrder=new List<long>{10,20,30,40,50};
+Check(ProfileDragOrder.Move(workspaceOrder,10,workspaceOrder.IndexOf(40))&&workspaceOrder.SequenceEqual(new long[]{20,30,40,10,50}),"filtered tab drag retains every hidden tab");
+Check(ProfileDragOrder.Move(workspaceOrder,50,workspaceOrder.IndexOf(20))&&workspaceOrder.SequenceEqual(new long[]{50,20,30,40,10}),"cross-profile tab moves to first slot");
+Check(!ProfileDragOrder.Move(workspaceOrder,50,workspaceOrder.IndexOf(50)),"drag to own slot has no write");
 
 // Tab width follows the available viewport, never the full window width.
 Check(TabStripSizing.Width(380,5,162,5)==72,"five tabs fit narrow desktop strip");

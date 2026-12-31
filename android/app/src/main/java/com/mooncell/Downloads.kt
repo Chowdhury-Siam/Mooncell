@@ -129,6 +129,7 @@ object Downloads {
     }
 
     fun startUrl(activity:MainActivity,profile:Long,privateMode:Boolean,url:String,agent:String?,disposition:String?,mime:String?,cookies:(String)->String?,suggestedName:String?=null,totalHint:Long=0,finished:()->Unit){
+        if(!privateMode&&!activity.ensureDownloadFolder{startUrl(activity,profile,privateMode,url,agent,disposition,mime,cookies,suggestedName,totalHint,finished)})return
         var partial:File?=null;var registered:Long?=null
         try{
             require(validLink(url)){"Enter a valid HTTP(S) file URL"}
@@ -168,34 +169,48 @@ object Downloads {
                     }
                     update("In progress",0)
                     var accelerated=false
+                    var rangeUpdate=android.os.SystemClock.elapsedRealtime()
                     if(canResume&&connections>1&&RangeTransfer.eligible(expected)&&flag.get()==0){
                         try{
                             file.outputStream().use{output->
-                                RangeTransfer.download(c.url,validator!!,expected,0,output,connections,{flag.get()!=0}){position->received=position;update("In progress",received)}
+                                RangeTransfer.download(c.url,validator!!,expected,0,output,connections,{flag.get()!=0}){position->received=position;val now=android.os.SystemClock.elapsedRealtime();if(now-rangeUpdate>=750){update("In progress",received);rangeUpdate=now}}
                             }
                             accelerated=received==expected||flag.get()!=0
                         }catch(e:Exception){
                             // A rejected initial batch falls back to the original full response.
                             // Preserve any validated contiguous prefix for resume instead of appending unverified bytes.
-                            if(received>0)throw e
+                            received=file.length()
+                            if(received>0){
+                                c.disconnect();connection=null
+                                if(flag.get()==0){received=resumeStream(c.url,validator!!,expected,file,received,opts.limitKiB,{flag.get()!=0}){received=it;update("In progress",it)}}
+                                accelerated=true
+                            }
                         }
                     }
-                    if(!accelerated&&flag.get()==0)c.inputStream.use{input->file.outputStream().use{output->
-                        val buffer=ByteArray(bufferSize(opts.limitKiB));var last=0L;var lastAt=android.os.SystemClock.elapsedRealtime();val gate=RateGate(opts.limitKiB)
+                    if(!accelerated&&flag.get()==0)try{c.inputStream.use{input->file.outputStream().use{output->
+                        val buffer=ByteArray(bufferSize(opts.limitKiB));var lastAt=android.os.SystemClock.elapsedRealtime();val gate=RateGate(opts.limitKiB)
                         while(flag.get()==0){
                             val n=input.read(buffer);if(n<0)break
+                            if(expected>0&&n>expected-received)throw java.io.IOException("Server sent too much data")
                             output.write(buffer,0,n);received+=n;gate.pace(n){flag.get()!=0}
                             val now=android.os.SystemClock.elapsedRealtime()
-                            if(received-last>=1024*1024||now-lastAt>=750){update("In progress",received);last=received;lastAt=now}
+                            if(now-lastAt>=750){update("In progress",received);lastAt=now}
                         }
                     }}
+                    if(canResume&&flag.get()==0&&received<expected){c.disconnect();connection=null;received=resumeStream(c.url,validator!!,expected,file,received,opts.limitKiB,{flag.get()!=0}){received=it;update("In progress",it)}}
+                    }catch(e:java.io.IOException){
+                        if(!canResume||flag.get()!=0)throw e
+                        c.disconnect();connection=null;received=resumeStream(c.url,validator!!,expected,file,file.length(),opts.limitKiB,{flag.get()!=0}){received=it;update("In progress",it)}
+                    }
                     if(flag.get()==2){file.delete();if(!privateMode)clearResume(profile,id);update("Cancelled",received)}
                     else if(flag.get()==1||(expected>0&&received!=expected)){
                         if(!canResume)file.delete()
                         update(if(canResume)"Paused" else "Interrupted",received)
                     }else{
-                        check(file.renameTo(target)){"Cannot finalize downloaded file"}
-                        if(!privateMode)clearResume(profile,id)
+                        if(privateMode)check(file.renameTo(target)){"Cannot finalize downloaded file"}
+                        else {
+                            finalizeRegular(activity,profile,id,file,target,name,type){flag.get()!=0}
+                        }
                         if(expected==0L)expected=received
                         update("Completed",received)
                     }
@@ -209,8 +224,48 @@ object Downloads {
             }
         }catch(e:Exception){partial?.delete();registered?.let{id->jobs.remove(id);running.remove(id);if(!privateMode)runCatching{NativeCore.call("download_update","profile" to profile,"id" to id,"status" to "Failed","received" to 0L,"total" to 0L)}};activity.toast(e.message?:"Cannot start download")}
     }
+    private fun finalizeRegular(activity:MainActivity,profile:Long,id:Long,file:File,target:File,name:String,type:String,stopped:()->Boolean){
+        val published=try{DownloadDestination.publish(activity,file,name,type,stopped)}catch(e:Exception){
+            if(stopped())throw e
+            // A full disk or revoked storage permission must not destroy a completed transfer.
+            check(file.renameTo(target)){"Cannot retain completed file"}
+            NativeCore.call("download_metadata","profile" to profile,"id" to id,"name" to name,"path" to target.absolutePath)
+            clearResume(profile,id)
+            activity.runOnUiThread{activity.toast("Could not save to Downloads. File kept in Mooncell; use Save.")}
+            return
+        }
+        NativeCore.call("download_metadata","profile" to profile,"id" to id,"name" to published.name,"path" to published.path)
+        file.delete();clearResume(profile,id)
+    }
+    private fun resumeStream(url:URL,etag:String,total:Long,file:File,start:Long,cap:Long,stopped:()->Boolean,progress:(Long)->Unit):Long{
+        var received=start
+        val gate=RateGate(cap)
+        repeat(3){attempt->
+            if(received==total||stopped())return received
+            val c=(url.openConnection() as HttpURLConnection).apply{
+                instanceFollowRedirects=false;connectTimeout=15000;readTimeout=30000
+                setRequestProperty("Range","bytes=$received-");setRequestProperty("If-Range",etag);setRequestProperty("Accept-Encoding","identity")
+            }
+            try{
+                require(c.responseCode==206&&c.getHeaderField("ETag")==etag&&c.getHeaderField("Content-Range")=="bytes $received-${total-1}/$total"&&(c.contentEncoding==null||c.contentEncoding.equals("identity",true))){"Server cannot safely resume; restart from website"}
+                c.inputStream.use{input->FileOutputStream(file,true).use{output->
+                    val buffer=ByteArray(bufferSize(cap));var last=android.os.SystemClock.elapsedRealtime()
+                    while(!stopped()&&received<total){
+                        val n=input.read(buffer,0,minOf(buffer.size.toLong(),total-received).toInt());if(n<0)throw java.io.EOFException("Incomplete download")
+                        output.write(buffer,0,n);received+=n;gate.pace(n,stopped)
+                        val now=android.os.SystemClock.elapsedRealtime()
+                        if(now-last>=750){progress(received);last=now}
+                    }
+                }}
+                progress(received);return received
+            }catch(e:java.io.IOException){progress(received);if(attempt==2||stopped())throw e;Thread.sleep(500L*(attempt+1))}
+            finally{c.disconnect()}
+        }
+        return received
+    }
     // Anonymous HTTPS range requests only. Never append without the original strong validator.
     fun resume(activity:MainActivity,profile:Long,id:Long,finished:()->Unit){
+        if(!activity.ensureDownloadFolder{resume(activity,profile,id,finished)})return
         val info=NativeCore.call("download_resume_get","profile" to profile,"id" to id) as? JSONObject ?: error("No resumable transfer")
         val root=File(activity.filesDir,"downloads/profile-$profile").canonicalFile
         val partial=File(info.getString("partial")).canonicalFile
@@ -229,27 +284,22 @@ object Downloads {
                 if(flag.get()!=0){if(flag.get()==2){partial.delete();clearResume(profile,id);update("Cancelled")}else update("Paused");return@execute}
                 running.add(id);update("In progress")
                 var parallel=false
+                var rangeUpdate=android.os.SystemClock.elapsedRealtime()
                 if(offset<total&&connections>1&&RangeTransfer.eligible(total-offset)&&flag.get()==0){
                     try{
-                        FileOutputStream(partial,true).use{output->RangeTransfer.download(url,etag,total,offset,output,connections,{flag.get()!=0}){position->received=position;update("In progress")}}
+                        FileOutputStream(partial,true).use{output->RangeTransfer.download(url,etag,total,offset,output,connections,{flag.get()!=0}){position->received=position;val now=android.os.SystemClock.elapsedRealtime();if(now-rangeUpdate>=750){update("In progress");rangeUpdate=now}}}
                         parallel=received==total||flag.get()!=0
-                    }catch(e:Exception){if(received>offset)throw e}
+                    }catch(e:Exception){received=partial.length();if(flag.get()!=0)parallel=true}
                 }
-                if(!parallel&&offset<total&&flag.get()==0){
-                    val c=(url.openConnection() as HttpURLConnection).apply{
-                        instanceFollowRedirects=false;connectTimeout=15000;readTimeout=15000
-                        setRequestProperty("Range","bytes=$offset-");setRequestProperty("If-Range",etag);setRequestProperty("Accept-Encoding","identity")
-                    };connection=c
-                    require(c.responseCode==206 && c.getHeaderField("ETag")==etag &&
-                        c.getHeaderField("Content-Range")=="bytes $offset-${total-1}/$total"&&
-                        (c.getHeaderField("Content-Encoding")==null||c.getHeaderField("Content-Encoding").equals("identity",true))){"Server cannot safely resume; restart from website"}
-                    c.inputStream.use{input->FileOutputStream(partial,true).use{output->
-                        val buffer=ByteArray(bufferSize(opts.limitKiB));var last=received;var lastAt=android.os.SystemClock.elapsedRealtime();val gate=RateGate(opts.limitKiB)
-                        while(flag.get()==0&&received<total){val n=input.read(buffer,0,minOf(buffer.size.toLong(),total-received).toInt());if(n<0)break;output.write(buffer,0,n);received+=n;gate.pace(n){flag.get()!=0};val now=android.os.SystemClock.elapsedRealtime();if(received-last>=1024*1024||now-lastAt>=750){update("In progress");last=received;lastAt=now}}
-                    }}
+                if(!parallel&&received<total&&flag.get()==0){
+                    received=resumeStream(url,etag,total,partial,received,opts.limitKiB,{flag.get()!=0}){received=it;update("In progress")}
+
                 }
                 if(flag.get()==2){partial.delete();clearResume(profile,id);update("Cancelled")}
-                else if(flag.get()==0&&received==total&&partial.renameTo(target)){clearResume(profile,id);update("Completed")}
+                else if(flag.get()==0&&received==total){
+                    finalizeRegular(activity,profile,id,partial,target,info.optString("name",target.name.substringAfter('-')),info.optString("mime")){flag.get()!=0}
+                    update("Completed")
+                }
                 else update("Paused")
             }catch(e:Exception){runCatching{if(flag.get()==2){partial.delete();clearResume(profile,id);update("Cancelled")}else update("Paused")};activity.runOnUiThread{activity.toast(e.message?:"Resume failed")}}
             finally{connection?.disconnect();running.remove(id);jobs.remove(id);activity.runOnUiThread{finished()}}
@@ -261,23 +311,25 @@ object Downloads {
         if(info!=null){val root=File(activity.filesDir,"downloads/profile-$profile").canonicalFile;val file=File(info.getString("partial")).canonicalFile;if(file.path.startsWith(root.path+File.separator))file.delete()}
         NativeCore.call("download_remove","profile" to profile,"id" to id)
     }
-    fun completedFile(activity:MainActivity,path:String):File{
+    fun completedFile(activity:android.content.Context,path:String):File{
         val file=File(path).canonicalFile
         val root=File(activity.filesDir,"downloads").canonicalFile
-        require(file.isFile && file.path.startsWith(root.path+File.separator)){"File not found"}
+        @Suppress("DEPRECATION")
+        val public=android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS).canonicalFile
+        require(file.isFile && (file.path.startsWith(root.path+File.separator)||(android.os.Build.VERSION.SDK_INT<29&&file.parentFile==public))){"File not found"}
         return file
     }
     private fun mime(file:File)=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())?:"application/octet-stream"
     fun open(activity:MainActivity,path:String){
-        val file=completedFile(activity,path)
-        val uri=FileProvider.getUriForFile(activity,"${activity.packageName}.downloads",file)
-        val intent=Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime(file)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val uri=DownloadDestination.contentUri(path)?:FileProvider.getUriForFile(activity,"${activity.packageName}.downloads",completedFile(activity,path))
+        val type=activity.contentResolver.getType(uri)?:mime(File(path))
+        val intent=Intent(Intent.ACTION_VIEW).setDataAndType(uri,type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         activity.startActivity(Intent.createChooser(intent,"Open download"))
     }
     fun share(activity:MainActivity,path:String){
-        val file=completedFile(activity,path)
-        val uri=FileProvider.getUriForFile(activity,"${activity.packageName}.downloads",file)
-        val intent=Intent(Intent.ACTION_SEND).setType(mime(file)).putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val uri=DownloadDestination.contentUri(path)?:FileProvider.getUriForFile(activity,"${activity.packageName}.downloads",completedFile(activity,path))
+        val type=activity.contentResolver.getType(uri)?:mime(File(path))
+        val intent=Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         intent.clipData=android.content.ClipData.newRawUri("Download",uri)
         activity.startActivity(Intent.createChooser(intent,"Share download"))
     }

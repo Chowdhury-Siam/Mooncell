@@ -1,0 +1,34 @@
+{
+  "app-id": "com.mooncell.Mooncell",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "49",
+  "sdk": "org.gnome.Sdk",
+  "command": "mooncell",
+  "finish-args": [
+    "--share=network",
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--socket=pulseaudio",
+    "--device=dri",
+    "--filesystem=xdg-download"
+  ],
+  "modules": [
+    {
+      "name": "mooncell",
+      "buildsystem": "simple",
+      "build-commands": [
+        "install -Dm755 mooncell /app/bin/mooncell",
+        "install -Dm644 mooncell.py /app/share/mooncell/mooncell.py",
+        "install -Dm644 app_updates.py /app/share/mooncell/app_updates.py",
+        "install -Dm755 libbrowser_core.so /app/share/mooncell/libbrowser_core.so",
+        "install -Dm644 com.mooncell.Mooncell.desktop /app/share/applications/com.mooncell.Mooncell.desktop",
+        "install -Dm644 com.mooncell.Mooncell.metainfo.xml /app/share/metainfo/com.mooncell.Mooncell.metainfo.xml",
+        "install -Dm644 Mooncell.png /app/share/icons/hicolor/256x256/apps/com.mooncell.Mooncell.png",
+        "python3 -c 'import gi; gi.require_version(\"Gtk\", \"4.0\"); gi.require_version(\"WebKit\", \"6.0\"); from gi.repository import Gtk, WebKit'",
+        "python3 /app/share/mooncell/mooncell.py --self-test"
+      ],
+      "sources": [{"type": "dir", "path": "payload"}]
+    }
+  ]
+}

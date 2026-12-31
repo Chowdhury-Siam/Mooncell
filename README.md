@@ -1,4 +1,4 @@
-# Mooncell v0.8.35
+# Mooncell v0.8.36
 
 Lightweight native browser for Android, Windows and Linux. Shared Rust/SQLite core; Android package `com.mooncell`.
 
@@ -7,6 +7,12 @@ Lightweight native browser for Android, Windows and Linux. Shared Rust/SQLite co
 | Android ARM64 (API 26+) | Kotlin / Material 3 Compose | Android System WebView + AndroidX WebKit 1.14.0 |
 | Windows x64 | C# / WinUI 3 | Microsoft Edge WebView2 |
 | Linux x64 | GTK 4 / Python | WebKitGTK 6.0 |
+
+## v0.8.36 — Custom Windows installer
+
+- Redesigned Mooncell setup with original high-DPI branding, automatic light/dark styling, an installation review screen, install/update recognition and real percentage progress.
+- Native setup retains custom install locations, optional desktop shortcut, WebView2 prerequisite checks, default-browser registration, silent updates and relaunch. Existing AppId, user data and teardown behavior remain unchanged.
+- GitHub Actions requires Inno Setup 6.6.1 or later and validates silent installation, repeat installation into the previous directory, data preservation, payload integrity and startup before release.
 
 ## v0.8.35 — Windows tab scrolling and drag reordering
 

@@ -21,6 +21,14 @@ internal static class DownloadFolder
         if(System.Text.RegularExpressions.Regex.IsMatch(name,@"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)",System.Text.RegularExpressions.RegexOptions.IgnoreCase))name="_"+name;
         return string.IsNullOrWhiteSpace(name)?"download.bin":name[..Math.Min(name.Length,120)];
     }
+    internal static void DeleteCompletedFile(string path){
+        if(!Path.IsPathFullyQualified(path))throw new IOException("Download location unavailable");
+        try{
+            var attrs=File.GetAttributes(path);
+            if((attrs&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)throw new IOException("Only individual downloaded files can be deleted");
+            File.Delete(path);
+        }catch(FileNotFoundException){}catch(DirectoryNotFoundException){}
+    }
     internal static string Publish(string source,string name,string? root=null){
         root??=Root();Directory.CreateDirectory(root);name=SafeName(name);
         var stem=Path.GetFileNameWithoutExtension(name);var ext=Path.GetExtension(name);

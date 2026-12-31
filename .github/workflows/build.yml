@@ -301,7 +301,18 @@ jobs:
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+          function Get-InnoVersion {
+            if (-not (Test-Path $iscc)) { return [version]'0.0' }
+            $file = (Get-Item $iscc).VersionInfo
+            return [version]::new($file.FileMajorPart,$file.FileMinorPart,$file.FileBuildPart,$file.FilePrivatePart)
+          }
+          # Dynamic light/dark setup styling requires Inno Setup 6.6 or newer.
+          # Prefer the runner's installed compiler; upgrade only if necessary.
+          if ((Get-InnoVersion) -lt [version]'6.6.1') {
+            choco upgrade innosetup --version=6.6.1 --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ((Get-InnoVersion) -lt [version]'6.6.1') { throw 'Inno Setup 6.6.1 or later is required' }
           & $iscc windows/installer/NativeBrowser.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Optional Windows installer signing
@@ -329,6 +340,27 @@ jobs:
           $report = Join-Path $PWD "windows-startup.json"
           $setup = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$installDir`"","/LOG=`"$installLog`"" -PassThru -Wait
           if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
+          # An in-place repair uses the original custom location and preserves
+          # browser data outside the installation tree. No app launch in silent mode.
+          $dataDir = Join-Path $env:LOCALAPPDATA 'NativeBrowser'
+          $marker = Join-Path $dataDir ("installer-preservation-" + [guid]::NewGuid() + ".txt")
+          $repairLog = Join-Path $PWD "windows-repair.log"
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          Set-Content -LiteralPath $marker -Value 'Mooncell user-data preservation check'
+          try {
+            $repair = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=`"$repairLog`"" -PassThru -Wait
+            if ($repair.ExitCode -ne 0) { throw "Installer repair failed: $($repair.ExitCode)" }
+            $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{65E4C996-32FF-40D0-BC28-57C93A1B7083}_is1'
+            $registered = (Get-ItemProperty -LiteralPath $key -Name InstallLocation).InstallLocation
+            if ([IO.Path]::TrimEndingDirectorySeparator($registered) -ne [IO.Path]::TrimEndingDirectorySeparator($installDir)) {
+              throw "Installer did not retain the previous custom installation path"
+            }
+            if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne 'Mooncell user-data preservation check') {
+              throw "Installer modified existing browser data"
+            }
+          } finally {
+            Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+          }
           $exe = Join-Path $installDir "Mooncell.exe"
           # Verify the installed tree matches the actual published payload, including
           # resource indexes and XBFs, before attempting to start WinUI.
@@ -407,6 +439,7 @@ jobs:
           name: Mooncell-Windows-startup-diagnostics
           path: |
             windows-install.log
+            windows-repair.log
             windows-startup.json
             windows-startup.log
             windows-startup.json.stage.json

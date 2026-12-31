@@ -167,6 +167,11 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
         },
         "block_hosts" => Ok(serde_json::from_str(include_str!("../../android/app/src/main/assets/blocker/hosts.json"))?),
         "customization_get"|"customization_save"|"customization_inherit"|"customization_presets"=>customization::dispatch(db,v),
+        "download_content_records" => {
+            let mut stmt=db.prepare("SELECT id,path FROM downloads WHERE status='Completed' AND path LIKE 'content://media/%'")?;
+            let records=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!(records))
+        },
         "export_workspace" => workspace_backup::export(db,v),
         "preview_workspace" => workspace_backup::preview(v),
         "restore_workspace" => workspace_backup::restore(db,v),
@@ -300,7 +305,7 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                     db.execute("INSERT INTO download_resume(id,url,etag,partial) SELECT id,?,?,? FROM downloads WHERE profile=? AND id=? ON CONFLICT(id) DO UPDATE SET url=excluded.url,etag=excluded.etag,partial=excluded.partial",params![str_arg(v,"url")?,str_arg(v,"etag")?,str_arg(v,"partial")?,p,int_arg(v,"id")?])?;Ok(json!(true))
                 }
                 "download_resume_get" => {
-                    let v=db.query_row("SELECT r.url,r.etag,r.partial,d.path,d.total FROM download_resume r JOIN downloads d ON d.id=r.id WHERE d.profile=? AND d.id=?",params![p,int_arg(v,"id")?],|r|Ok(json!({"url":r.get::<_,String>(0)?,"etag":r.get::<_,String>(1)?,"partial":r.get::<_,String>(2)?,"path":r.get::<_,String>(3)?,"total":r.get::<_,i64>(4)?}))).optional()?;Ok(json!(v))
+                    let v=db.query_row("SELECT r.url,r.etag,r.partial,d.path,d.total,d.name,COALESCE(x.mime,'') FROM download_resume r JOIN downloads d ON d.id=r.id LEFT JOIN download_details x ON d.id=x.id WHERE d.profile=? AND d.id=?",params![p,int_arg(v,"id")?],|r|Ok(json!({"url":r.get::<_,String>(0)?,"etag":r.get::<_,String>(1)?,"partial":r.get::<_,String>(2)?,"path":r.get::<_,String>(3)?,"total":r.get::<_,i64>(4)?,"name":r.get::<_,String>(5)?,"mime":r.get::<_,String>(6)?}))).optional()?;Ok(json!(v))
                 }
                 "download_resume_clear" => {db.execute("DELETE FROM download_resume WHERE id IN (SELECT id FROM downloads WHERE profile=? AND id=?)",params![p,int_arg(v,"id")?])?;Ok(json!(true))}
                 "download_remove" => { db.execute("DELETE FROM downloads WHERE profile=? AND id=?",params![p,int_arg(v,"id")?])?;Ok(json!(true)) }

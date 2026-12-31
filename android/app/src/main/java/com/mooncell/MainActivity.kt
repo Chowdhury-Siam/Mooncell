@@ -19,6 +19,7 @@ import androidx.core.view.doOnPreDraw
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.activity.compose.setContent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -195,8 +196,9 @@ class MainActivity : ComponentActivity() {
     private fun dismissPanel(){
         if(backupBusy)return
         clearWorkspacePreview();entry="";backupPassword="";remoteToken="";shortcutTitle="";shortcutUrl=""
+        if(panel=="pageTools"){panel="menu";return}
         if(settingsContext&&panel!="settings"){
-            panel=when(panel){"filters","subscriptions","logins","appLock"->"settingsPrivacy";"homepage"->"settingsAppearance";"history","bookmarks","shortcuts"->"settingsData";"remote","backup","workspaceBackup"->"settingsBackup";"settingsUpdates"->"settings";else->"settings"}
+            panel=when(panel){"filters","subscriptions","appLock"->"settingsPrivacy";"logins"->"settingsPasswords";"homepage"->"settingsAppearance";"history","bookmarks","shortcuts"->"settingsData";"remote","backup","workspaceBackup"->"settingsBackup";"downloads"->"settingsDownloads";"settingsUpdates"->"settings";else->"settings"}
         }else{panel="";settingsContext=false}
     }
     private fun openShortcuts(){reloadShortcuts();shortcutTitle="";shortcutUrl="";panel="shortcuts"}
@@ -355,7 +357,21 @@ class MainActivity : ComponentActivity() {
                     if("logins" in selectedKeys)logins.put(JSONArray().put(id).put(LoginVault(this,id).exportPortable()))
                     if("site_preferences" in selectedKeys)sitePreferences.put(JSONArray().put(id).put(AutoplayChoices.exportPortable(this,id)))
                 }
-                val data=NativeCore.call("export_workspace","password" to password,"sections" to sections,"logins" to logins,"site_preferences" to sitePreferences) as String
+                val contentFiles=JSONArray()
+                if("files" in selectedKeys){
+                    var used=0
+                    for(row in NativeCore.list("download_content_records")){
+                        val path=row.getString("path");val id=row.getLong("id")
+                        val input=runCatching{DownloadDestination.input(this,path)}.getOrNull()?:continue
+                        val bytes=input.use{stream->
+                            val out=java.io.ByteArrayOutputStream();val buffer=ByteArray(65536)
+                            while(true){val n=stream.read(buffer);if(n<0)break;require(used+out.size()+n<=12*1024*1024){"Downloaded files exceed the 12 MiB backup limit"};out.write(buffer,0,n)}
+                            out.toByteArray()
+                        }
+                        used+=bytes.size;contentFiles.put(JSONArray().put(id).put(android.util.Base64.encodeToString(bytes,android.util.Base64.NO_WRAP)))
+                    }
+                }
+                val data=NativeCore.call("export_workspace","password" to password,"sections" to sections,"logins" to logins,"site_preferences" to sitePreferences,"download_content_files" to contentFiles) as String
                 contentResolver.openOutputStream(uri,"wt")?.use{it.write(data.toByteArray(Charsets.UTF_8))}?:error("Cannot open backup file")
             };runOnUiThread{backupBusy=false;notifyUser(result.exceptionOrNull()?.message?:"Encrypted workspace exported")}}
         }
@@ -451,6 +467,16 @@ class MainActivity : ComponentActivity() {
     private var pendingPermission: ((Boolean)->Unit)?=null
     private val permissionPicker=registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){ result->
         pendingPermission?.invoke(result.isNotEmpty()&&result.values.all{it});pendingPermission=null
+    }
+    private var pendingPublicDownload:(()->Unit)?=null
+    private val publicDownloadPermission=registerForActivityResult(ActivityResultContracts.RequestPermission()){granted->
+        val action=pendingPublicDownload;pendingPublicDownload=null
+        if(granted&&!appLocked)action?.invoke() else notifyUser("Allow storage access to save to Downloads.")
+    }
+    internal fun ensureDownloadFolder(action:()->Unit):Boolean{
+        if(android.os.Build.VERSION.SDK_INT>=29||checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)==PackageManager.PERMISSION_GRANTED)return true
+        if(pendingPublicDownload==null){pendingPublicDownload=action;publicDownloadPermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)}
+        return false
     }
     private val downloadNotificationPicker=registerForActivityResult(ActivityResultContracts.RequestPermission()){ granted->
         if(!granted)notifyUser("Downloads will continue; progress is available in Downloads")
@@ -866,13 +892,12 @@ class MainActivity : ComponentActivity() {
         val path=exportDownloadPath;exportDownloadPath=null
         if(uri!=null&&path!=null){
             thread{val result=runCatching{
-                val file=Downloads.completedFile(this,path)
-                contentResolver.openOutputStream(uri,"wt")?.use{out->file.inputStream().use{it.copyTo(out)}}?:error("Cannot open destination")
+                contentResolver.openOutputStream(uri,"wt")?.use{out->DownloadDestination.input(this,path).use{it.copyTo(out)}}?:error("Cannot open destination")
             };runOnUiThread{notifyUser(result.exceptionOrNull()?.message?:"Download saved")}}
         }
     }
     private fun saveDownload(item:JSONObject){
-        val path=item.getString("path");Downloads.completedFile(this,path)
+        val path=item.getString("path")
         exportDownloadPath=path;saveDownloadPicker.launch(item.getString("name"))
     }
     private fun openRecords(op: String) { records = if(op=="downloads") Downloads.list(profile,selected?.privateMode==true) else NativeCore.list(op,"profile" to profile); panel=op }
@@ -1194,16 +1219,21 @@ class MainActivity : ComponentActivity() {
                 Icon(chromeIcon("arrow"),null)
             }
         }
-        ChromeSection("General"){
+        ChromeSection("Browsing"){
             ChromeRow("Search engine",searchLabel(),"search"){openSearchSettings()}
             ChromeRow("Appearance","Theme, homepage and toolbar","settings"){panel="settingsAppearance"}
             ChromeRow("Customization","Theme, toolbar, tabs, start page and presets","edit"){panel="customization"}
-            ChromeRow("Extensions","Compatibility and built-in alternatives","extensions"){panel="extensions"}
-            ChromeRow("Downloads",icon="downloads"){safe{openRecords("downloads")}}
+        }
+        ChromeSection("Browser tools"){
+            ChromeRow("Extensions","Compatibility and extension setup","extensions"){panel="extensions"}
+            ChromeRow("Download settings","Connections, speed and storage","downloads"){panel="settingsDownloads"}
             ChromeRow("Performance","Live tab memory limit","info"){panel="settingsPerformance"}
         }
-        ChromeSection("Privacy & data"){
-            ChromeRow("Privacy and security","Tracking, blocking and passwords","privacy"){panel="settingsPrivacy"}
+        ChromeSection("Privacy & security"){
+            ChromeRow("Privacy and security","Tracking, blocking and site rules","privacy"){panel="settingsPrivacy"}
+            ChromeRow("Password manager","Proton Pass and saved logins","profile"){panel="settingsPasswords"}
+        }
+        ChromeSection("Your data"){
             ChromeRow("Personal data","History, bookmarks and shortcuts","profile"){panel="settingsData"}
             ChromeRow("Backup & Restore","Portable encrypted browser data","privacy"){panel="settingsBackup"}
         }
@@ -1213,7 +1243,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun panelTitle()=when(panel){
-        "chooseProfile"->"Open tab in";"profiles"->"Profiles";"extensions"->"Extensions";"history"->"History";"bookmarks"->"Bookmarks";"settings"->"Settings";"settingsSearch"->"Search engine";"settingsAppearance"->"Appearance";"settingsPrivacy"->"Privacy and security";"appLock"->"App lock";"settingsPerformance"->"Performance";"settingsData"->"Personal data";"settingsBackup"->"Backup & Restore";"workspaceBackup"->"Backup & Restore";"settingsAbout"->"About";"settingsUpdates"->"App updates";"customization"->"Customization";"shortcuts"->"Start page shortcuts";"homepage"->"Homepage";"downloads"->"Downloads";"filters"->"Custom blocking rules";"subscriptions"->"Filter subscriptions";"backup"->"Encrypted backup";"remote"->"Remote backup";"logins"->"Saved logins";"tabmeta"->"Tab settings";else->"Browser menu"
+        "chooseProfile"->"Open tab in";"profiles"->"Profiles";"extensions"->"Extensions";"history"->"History";"bookmarks"->"Bookmarks";"settings"->"Settings";"settingsSearch"->"Search engine";"settingsAppearance"->"Appearance";"settingsPrivacy"->"Privacy and security";"appLock"->"App lock";"settingsPerformance"->"Performance";"settingsData"->"Personal data";"settingsBackup"->"Backup & Restore";"workspaceBackup"->"Backup & Restore";"settingsAbout"->"About";"settingsUpdates"->"App updates";"settingsDownloads"->"Download settings";"settingsPasswords"->"Password manager";"customization"->"Customization";"shortcuts"->"Start page shortcuts";"homepage"->"Homepage";"downloads"->"Downloads";"filters"->"Custom blocking rules";"subscriptions"->"Filter subscriptions";"backup"->"Encrypted backup";"remote"->"Remote backup";"logins"->"Saved logins";"tabmeta"->"Tab settings";"pageTools"->"Page tools";else->"Browser menu"
     }
 
     @Composable private fun UpdateSettings(){
@@ -1224,15 +1254,48 @@ class MainActivity : ComponentActivity() {
         var downloading by remember{mutableStateOf(false)}
         var message by remember{mutableStateOf("Check for a new stable Mooncell release.")}
         var transferred by remember{mutableLongStateOf(0L)}
+        var operation by remember{mutableStateOf<kotlinx.coroutines.Job?>(null)}
+        var verifiedFile by remember{mutableStateOf<File?>(null)}
+        val permission=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){
+            val file=verifiedFile
+            if(!appLocked&&file!=null&&packageManager.canRequestPackageInstalls()){
+                try{AppUpdates.install(this@MainActivity,file);message="Verified. Confirm installation."}
+                catch(e:Exception){message=e.message?:"Installer could not start"}
+            }else message="Installation permission not granted. Tap Install update to try again."
+        }
         suspend fun check(){
-            checking=true;release=null;message="Checking GitHub Releases…"
+            checking=true;message="Checking for stable updates…"
             try{
-                release=kotlinx.coroutines.withTimeout(60000){AppUpdates.check(this@MainActivity)}
-                message=if(release==null)"You are up to date." else "A new stable version is available."
+                val found=kotlinx.coroutines.withTimeout(95000){AppUpdates.check(this@MainActivity)}
+                release=found;verifiedFile=null;transferred=0
+                message=if(found==null)"You are up to date." else "A new stable version is available."
             }catch(e:kotlinx.coroutines.TimeoutCancellationException){message="Update check timed out. Try again."}
             catch(e:kotlinx.coroutines.CancellationException){throw e}
             catch(e:Exception){message=e.message?:"Update check failed"}
             finally{checking=false}
+        }
+        fun install(available:AppUpdates.Release){
+            if(downloading||checking)return
+            operation=scope.launch{
+                downloading=true;message="Preparing verified update…"
+                try{
+                    val file=kotlinx.coroutines.withTimeout(45*60*1000L){
+                        AppUpdates.download(this@MainActivity,available){transferred=it}
+                    }
+                    verifiedFile=file
+                    if(appLocked)return@launch
+                    if(packageManager.canRequestPackageInstalls()){
+                        message="Verified. Confirm installation."
+                        AppUpdates.install(this@MainActivity,file)
+                    }else{
+                        message="Download verified. Allow app installation to continue."
+                        permission.launch(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:$packageName")))
+                    }
+                }catch(e:kotlinx.coroutines.TimeoutCancellationException){message="Download paused. Tap Install update to resume."}
+                catch(e:kotlinx.coroutines.CancellationException){message="Download paused. Your progress is saved.";throw e}
+                catch(e:Exception){message=e.message?:"Update failed. Try again."}
+                finally{downloading=false}
+            }
         }
         LaunchedEffect(Unit){check()}
         ChromeSection("Stable channel"){
@@ -1240,9 +1303,7 @@ class MainActivity : ComponentActivity() {
                 Text("Mooncell $current",style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.SemiBold)
                 Text(message,style=MaterialTheme.typography.bodyMedium)
                 if(checking)LinearProgressIndicator(Modifier.fillMaxWidth())
-                Button(enabled=!checking&&!downloading,onClick={scope.launch{check()}},modifier=Modifier.fillMaxWidth()){
-                    Text("Check for updates")
-                }
+                OutlinedButton(enabled=!checking&&!downloading,onClick={scope.launch{check()}},modifier=Modifier.fillMaxWidth()){Text("Check for updates")}
             }
         }
         release?.let{available->
@@ -1250,27 +1311,16 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
                     Text("Version ${available.version}",style=MaterialTheme.typography.titleLarge)
                     Text(String.format(java.util.Locale.getDefault(),"%.1f MB · Android ARM64",available.size/1048576.0),style=MaterialTheme.typography.bodyMedium)
-                    if(downloading){
+                    if(downloading||transferred>0){
                         LinearProgressIndicator(progress={ (transferred.toDouble()/available.size).toFloat().coerceIn(0f,1f) },modifier=Modifier.fillMaxWidth())
-                        Text(String.format(java.util.Locale.getDefault(),"%.1f / %.1f MB",transferred/1048576.0,available.size/1048576.0),style=MaterialTheme.typography.labelMedium)
+                        Text(String.format(java.util.Locale.getDefault(),"%.1f / %.1f MB · %d%%",transferred/1048576.0,available.size/1048576.0,(100L*transferred/available.size).toInt()),style=MaterialTheme.typography.labelMedium)
+                        if(downloading&&transferred==available.size)Text("Verifying installer…",style=MaterialTheme.typography.labelSmall)
                     }
-                    Text("Installs over Mooncell and retains regular profiles and tabs. Private tabs are not restored. Android will ask you to confirm installation.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(enabled=!checking&&!downloading,onClick={
-                        if(!packageManager.canRequestPackageInstalls()){
-                            safe{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:$packageName")))}
-                            message="Allow app installation for Mooncell, then return and tap Install update."
-                        }else scope.launch{
-                            downloading=true;transferred=0;message="Downloading and verifying update…"
-                            try{
-                                val file=kotlinx.coroutines.withTimeout(15*60*1000L){AppUpdates.download(this@MainActivity,available){transferred=it}}
-                                if(!appLocked){message="Verified. Confirm in the Android installer.";AppUpdates.install(this@MainActivity,file)}
-                            }catch(e:kotlinx.coroutines.TimeoutCancellationException){message="Update download timed out. Try again."}
-                            catch(e:kotlinx.coroutines.CancellationException){throw e}
-                            catch(e:Exception){message=e.message?:"Update failed"}
-                            finally{downloading=false}
-                        }
-                    },modifier=Modifier.fillMaxWidth()){Text(if(downloading)"Downloading…" else "Install update")}
-                    Text("Leaving this page cancels an active download.",style=MaterialTheme.typography.labelSmall)
+                    Button(enabled=!checking&&!downloading,onClick={install(available)},modifier=Modifier.fillMaxWidth()){
+                        Text(if(downloading)"Downloading…" else if(verifiedFile!=null)"Install downloaded update" else if(transferred>0)"Resume & install" else "Install update")
+                    }
+                    if(downloading)OutlinedButton(onClick={operation?.cancel()},modifier=Modifier.fillMaxWidth()){Text("Pause download")}
+                    Text("Regular profiles and tabs stay intact. Android confirms installation. If the connection drops or you leave this page, the next download resumes automatically.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             if(available.notes.isNotBlank())ChromeSection("Release notes"){
@@ -1299,15 +1349,33 @@ class MainActivity : ComponentActivity() {
                 if(privateMode||ui.ui("start_mode")!="blank")Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=24.dp).mooncellEnter(selected?.id),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
                     Spacer(Modifier.height(if(compact)8.dp else 32.dp))
                     if(!privateMode&&ui.on("start_search",true)&&ui.ui("search_position")=="top")SearchBox()
-                    if(privateMode||ui.on("logo")){BrowserMark(Modifier.size(if(compact)48.dp else 76.dp));Text(if(privateMode)"Private browsing" else "Mooncell",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold,color=uiContrast(pageColor))}
+                    if(privateMode||ui.on("logo")){
+                        Surface(shape=RoundedCornerShape(topStart=32.dp,topEnd=12.dp,bottomStart=12.dp,bottomEnd=32.dp),color=MaterialTheme.colorScheme.surfaceContainer,modifier=Modifier.fillMaxWidth()){
+                            Row(Modifier.padding(if(compact)12.dp else 20.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)){
+                                BrowserMark(Modifier.size(if(compact)44.dp else 64.dp))
+                                Column(Modifier.weight(1f)){
+                                    Text(if(privateMode)"Private browsing" else "Mooncell",style=MaterialTheme.typography.headlineMedium,fontWeight=FontWeight.Bold)
+                                    if(!privateMode)Text(profileName,style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+                                }
+                                if(!privateMode)ChromeButton("profile","Manage profiles",{safe{refreshProfiles();panel="profiles"}})
+                            }
+                        }
+                    }
                     if(privateMode)Text("Private tabs aren’t saved when you close the browser.",style=MaterialTheme.typography.bodyMedium)
                     else{
                         if(ui.on("clock",false))Text(java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(time)),style=MaterialTheme.typography.headlineLarge,color=uiContrast(pageColor))
                         if(ui.on("date",false))Text(java.text.DateFormat.getDateInstance(java.text.DateFormat.FULL).format(java.util.Date(time)),color=uiContrast(pageColor))
                         if(ui.on("start_search",true)&&ui.ui("search_position","center")=="center")SearchBox()
                         if(ui.on("shortcuts")){
+                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                                listOf("Bookmarks" to "bookmarks","History" to "history","Downloads" to "downloads").forEach{(label,action)->
+                                    FilledTonalButton(onClick={safe{openRecords(action)}},modifier=Modifier.weight(1f),contentPadding=PaddingValues(horizontal=3.dp,vertical=10.dp)){
+                                        Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(4.dp)){Icon(chromeIcon(action),null);Text(label,style=MaterialTheme.typography.labelSmall,maxLines=1)}
+                                    }
+                                }
+                            }
                             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text("Quick sites",style=MaterialTheme.typography.titleMedium,color=uiContrast(pageColor));ChromeButton("edit","Manage shortcuts",{safe{openShortcuts()}})}
-                            val items=shortcuts.map{Triple(it.getString("title"),it.getString("title").take(1),it.getString("url"))}+listOf(Triple("Bookmarks","bookmarks",""),Triple("Add site","+",""))
+                            val items=shortcuts.map{Triple(it.getString("title"),it.getString("title").take(1),it.getString("url"))}+listOf(Triple("Add site","+",""))
                             val columns=ui.num("shortcut_columns",4).coerceIn(2,6)
                             items.chunked(columns).forEach{row->Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){
                                 row.forEach{(title,mark,url)->ShortcutTile(title,mark,Modifier.weight(1f)){if(url.isNotEmpty())navigate(url) else if(mark=="+")safe{openShortcuts()}else safe{openRecords("bookmarks")}}}
@@ -1402,61 +1470,67 @@ class MainActivity : ComponentActivity() {
         }
     }
     @OptIn(ExperimentalMaterial3Api::class)
-    @Composable private fun BrowserMenu(){
+    @Composable private fun BrowserMenu(pageTools:Boolean=false){
         val privateMode=selected?.privateMode==true
         ModalBottomSheet(onDismissRequest={panel=""},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true),containerColor=MaterialTheme.colorScheme.surface,shape=RoundedCornerShape(topStart=32.dp,topEnd=32.dp)){
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start=16.dp,end=16.dp,bottom=22.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                    Text(profileName,style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
-                    TextButton(onClick={refreshProfiles();panel="profiles"}){Text("Profiles")}
-                }
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                    chromeOptions.order("quick_actions",listOf("bookmarks","history","downloads")).take(7).forEach{icon->val label=uiLabel(icon);val enabled=!privateMode||icon !in listOf("bookmarks","history")
-                        Surface(Modifier.width(96.dp).height(76.dp).clickable(enabled=enabled){panel="";toolbarAction(icon)},shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.secondaryContainer){
-                            Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
-                                Icon(chromeIcon(icon),null,Modifier.size(24.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)
-                                Text(label,style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSecondaryContainer,modifier=Modifier.padding(top=8.dp))
+                val actions=chromeOptions.order("menu_actions",listOf("new_tab","private_tab","bookmark","tab_meta","site_block","settings","lock"))
+                if(!pageTools){
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        Text(profileName,style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+                        TextButton(onClick={refreshProfiles();panel="profiles"}){Text("Profiles")}
+                    }
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        chromeOptions.order("quick_actions",listOf("bookmarks","history","downloads")).take(7).forEach{icon->
+                            val label=uiLabel(icon);val enabled=!privateMode||icon !in listOf("bookmarks","history")
+                            Surface(Modifier.width(96.dp).height(64.dp).clickable(enabled=enabled){panel="";toolbarAction(icon)},shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer){
+                                Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
+                                    Icon(chromeIcon(icon),null,Modifier.size(22.dp),tint=MaterialTheme.colorScheme.onSecondaryContainer)
+                                    Text(label,style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSecondaryContainer,modifier=Modifier.padding(top=5.dp))
+                                }
                             }
                         }
                     }
-                }
-                Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surfaceContainer){
-                    Column{
-                        chromeOptions.order("menu_actions",listOf("new_tab","private_tab","bookmark","tab_meta","extensions","backup","remote","subscriptions","site_block","settings","lock")).forEach{action->
-                            when(action){
+                    Surface(shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.surfaceContainer){
+                        Column{
+                            actions.forEach{action->when(action){
                                 "new_tab"->ChromeRow("New tab",icon="add"){safe{requestNewTab()}}
                                 "private_tab"->ChromeRow("New private tab",icon="privacy"){safe{newTab(true)}}
-                                "bookmark"->if(!privateMode)ChromeRow("Bookmark current page",icon="bookmarks"){bookmarkCurrent()}
-                                "tab_meta"->ChromeRow("Pin or group tab",icon="edit"){entry=selected?.group.orEmpty();panel="tabmeta"}
-                                "extensions"->ChromeRow("Extensions",icon="extensions"){panel="extensions"}
-                                "backup"->if(!privateMode)ChromeRow("Backup & Restore",icon="privacy"){settingsContext=true;panel="settingsBackup"}
-                                "remote"->if(!privateMode)ChromeRow("Remote backup",icon="sync"){panel="remote"}
-                                "subscriptions"->ChromeRow("Filter subscriptions",icon="privacy"){panel="subscriptions"}
-                                "settings"->ChromeRow("Settings",icon="settings"){openSettings()}
+                                "settings"->{ChromeRow("Page tools",icon="edit"){panel="pageTools"};ChromeRow("Settings",icon="settings"){openSettings()}}
                                 "lock"->if(appLockEnabled)ChromeRow("Lock now",icon="privacy"){lockNow()}
-                            }
-                        }
-                        if(!chromeOptions.on("strip_visible"))ChromeRow("All tabs",icon="reorder"){panel="";safe{showOverview()}}
-                        if(!privateMode&&settings.optString("ad_block")=="true"&&selected?.url?.startsWith("http")==true){
-                            val host=Uri.parse(selected!!.url).host?.lowercase()?.trimEnd('.').orEmpty()
-                            if(settings.optString("javascript")=="true"&&host.contains('.')&&!WebBlocking.exempt(profile,selected!!.url)){
-                                ChromeRow(if(pickerTab===selected&&pickerUrl==selected?.url)"Save picked element" else "Block an element",icon="privacy"){safe{pickElement()}}
-                                if(pickerTab===selected)ChromeRow("Cancel element picker",icon="close"){safe{stopPicker();panel=""}}
-                            }
-                            if(host.contains('.')&&"site_block" in chromeOptions.order("menu_actions",listOf("site_block")))ChromeRow(if(WebBlocking.exempt(profile,selected!!.url))"Enable blocking on this site" else "Pause blocking on this site","$host · "+selected!!.blockedRequests.get()+" blocked","privacy"){safe{
-                                val old=settings.optString("filter_exceptions").lines().filter{it.isNotBlank()}.toMutableSet()
-                                if(WebBlocking.exempt(profile,selected!!.url))old.removeAll{host==it||host.endsWith("."+it)}else old.add(host)
-                                setting("filter_exceptions",old.joinToString("\n"));panel="";refreshSelectedPage()
                             }}
+                            if(!chromeOptions.on("strip_visible"))ChromeRow("All tabs",icon="reorder"){panel="";safe{showOverview()}}
+                        }
+                    }
+                }else{
+                    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                        ChromeButton("back","Back to browser menu",{panel="menu"})
+                        Text("Page tools",style=MaterialTheme.typography.titleLarge,modifier=Modifier.weight(1f))
+                    }
+                    Surface(shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.surfaceContainer){
+                        Column{
+                            if("tab_meta" in actions)ChromeRow("Pin or group tab",icon="edit"){entry=selected?.group.orEmpty();panel="tabmeta"}
+                            if(!privateMode&&settings.optString("ad_block")=="true"&&selected?.url?.startsWith("http")==true){
+                                val host=Uri.parse(selected!!.url).host?.lowercase()?.trimEnd('.').orEmpty()
+                                if(settings.optString("javascript")=="true"&&host.contains('.')&&!WebBlocking.exempt(profile,selected!!.url)){
+                                    ChromeRow(if(pickerTab===selected&&pickerUrl==selected?.url)"Save picked element" else "Block an element",icon="privacy"){safe{pickElement()}}
+                                    if(pickerTab===selected)ChromeRow("Cancel element picker",icon="close"){safe{stopPicker();panel=""}}
+                                }
+                                if(host.contains('.')&&"site_block" in actions)ChromeRow(if(WebBlocking.exempt(profile,selected!!.url))"Enable blocking on this site" else "Pause blocking on this site","$host · "+selected!!.blockedRequests.get()+" blocked","privacy"){safe{
+                                    val old=settings.optString("filter_exceptions").lines().filter{it.isNotBlank()}.toMutableSet()
+                                    if(WebBlocking.exempt(profile,selected!!.url))old.removeAll{host==it||host.endsWith("."+it)}else old.add(host)
+                                    setting("filter_exceptions",old.joinToString("\n"));panel="";refreshSelectedPage()
+                                }}
+                            }
                         }
                     }
                 }
-                Surface(shape=RoundedCornerShape(25.dp),color=MaterialTheme.colorScheme.surfaceContainerHigh){
+                if(!pageTools)Surface(shape=RoundedCornerShape(25.dp),color=MaterialTheme.colorScheme.surfaceContainerHigh){
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly){
                         ChromeButton("back","Back",{selected?.session?.goBack();panel=""},selected?.back==true)
                         ChromeButton("forward","Forward",{selected?.session?.goForward();panel=""})
                         ChromeButton("reload","Reload",{safe{refreshSelectedPage()};panel=""})
-                        ChromeButton("bookmarks","Bookmark page",{bookmarkCurrent()},!privateMode&&selected?.url!="about:blank")
+                        if("bookmark" in actions)ChromeButton("bookmarks","Bookmark page",{bookmarkCurrent()},!privateMode&&selected?.url!="about:blank")
                         ChromeButton("close","Close tab",{selected?.let{safe{closeTab(it)}};panel=""})
                     }
                 }
@@ -1668,11 +1742,9 @@ class MainActivity : ComponentActivity() {
                                 Text("Windows supports local extension imports. Open Mooncell on Windows and go to Settings → Extensions → Install from Chrome Web Store, follow the steps in Chrome, then import the installed extension.")
                             }
                         }
-                        ChromeSection("Built-in alternatives"){
-                            ChromeToggle("Content blocking","Block common advertising and tracking requests",settings.optString("ad_block")=="true"){safe{setting("ad_block",it.toString())}}
-                            ChromeToggle("Advanced Rust blocker","Required for uBlock and EasyList subscriptions",settings.optString("advanced_block")=="true"){safe{setting("advanced_block",it.toString())}}
-                            ChromeRow("Custom blocking rules","Edit rules for this profile","privacy"){safe{entry=NativeCore.call("filter_source","profile" to profile) as String;panel="filters"}}
-                            ChromeRow("Filter subscriptions","Manage supported filter lists","sync"){safe{subscriptions()}}
+                        ChromeSection("Built-in tools"){
+                            ChromeRow("Content blocking and filters","Manage in Privacy & security","privacy"){panel="settingsPrivacy"}
+                            ChromeRow("Password manager","Proton Pass and Android autofill","profile"){panel="settingsPasswords"}
                         }
                     }
                     "appLock" -> AppLockSettings()
@@ -1687,6 +1759,32 @@ class MainActivity : ComponentActivity() {
                             ChromeRow("Custom blocking rules",icon="privacy"){safe{entry=NativeCore.call("filter_source","profile" to profile) as String;panel="filters"}}
                             ChromeRow("Filter subscriptions",icon="sync"){safe{subscriptions()}}
                             settings.optString("filter_exceptions").lines().filter{it.isNotBlank()}.forEach{host->ChromeRow("Resume protection: "+host,icon="privacy"){safe{setting("filter_exceptions",settings.optString("filter_exceptions").lines().filter{it!=host&&it.isNotBlank()}.joinToString("\n"))}}}
+
+                        }
+                    }
+                    "settingsDownloads" -> {
+                        ChromeSection("Storage"){
+                            Column(Modifier.padding(16.dp)){Text("Downloads",style=MaterialTheme.typography.titleMedium);Text("Completed regular downloads are saved automatically in the system Downloads folder. Private downloads remain temporary unless explicitly saved.")}
+                            ChromeRow("Open download manager",icon="downloads"){safe{openRecords("downloads")}}
+                        }
+                        ChromeSection("Transfer settings"){Column(Modifier.padding(14.dp)){DownloadControls()}}
+                    }
+                    "settingsPasswords" -> {
+                        ChromeSection("Proton Pass"){
+                            Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+                                Text("Passwords, passkeys and autofill",style=MaterialTheme.typography.titleMedium)
+                                Text("Install Proton Pass, sign in in its own app, and select it as Android’s autofill service. Mooncell uses native WebView autofill in regular tabs; private tabs disable autofill. Support varies with Android and WebView.")
+                            }
+                            ChromeRow("Proton Pass","Use Android’s password autofill service","profile"){safe{
+                                // Open system service picker, never silently select a provider.
+                                val picker=Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,Uri.parse("package:proton.android.pass"))
+                                try{startActivity(picker)}catch(_:Exception){startActivity(Intent(android.provider.Settings.ACTION_SETTINGS))}
+                                notifyUser("Choose Proton Pass as your autofill service, then return to Mooncell.")
+                            }}
+                            ChromeRow("Open or install Proton Pass","Official password manager","profile"){safe{
+                                val installed=packageManager.getLaunchIntentForPackage("proton.android.pass")
+                                startActivity(installed?:Intent(Intent.ACTION_VIEW,Uri.parse("https://proton.me/pass/download")))
+                            }}
                             ChromeRow("Legacy saved logins","Read-only account list from older versions","profile"){safe{records=loginVault.labels();panel="logins"}}
                         }
                     }
@@ -1941,7 +2039,12 @@ class MainActivity : ComponentActivity() {
                     val now=android.os.SystemClock.elapsedRealtime();val elapsed=(now-timestamp).coerceAtLeast(1)
                     fresh.forEach{row->
                         val id=row.getLong("id");val got=row.optLong("received")
-                        val rate=if(row.optString("status")=="In progress"&&previous.containsKey(id))((got-previous.getValue(id)).coerceAtLeast(0)*1000/elapsed) else 0L
+                        val rate=if(row.optString("status")=="In progress"&&previous.containsKey(id)){
+                            val instant=(got-previous.getValue(id)).coerceAtLeast(0)*1000.0/elapsed
+                            val old=rates[id]?:0L
+                            val weight=1.0-kotlin.math.exp(-elapsed/3200.0)
+                            (old+(instant-old)*weight).toLong()
+                        } else 0L
                         if(rates[id]!=rate)rates[id]=rate
                         previous[id]=got
                     }
@@ -1991,6 +2094,7 @@ class MainActivity : ComponentActivity() {
                     if(finalUrl.isNotBlank()&&finalUrl!=source){OutlinedTextField(finalUrl,{},readOnly=true,label={Text("Final redirected link")},modifier=Modifier.fillMaxWidth(),maxLines=4);TextButton(onClick={copyDownloadLink(finalUrl)}){Text("Copy final link")}}
                     if(source.isBlank())Text("Link not recorded for this older download.")
                     if(item.optInt("connections")>0)Text("Connection limit: ${item.optInt("connections")} · Speed limit: "+if(item.optLong("limit_kib")>0)"${item.optLong("limit_kib")} KiB/s" else "Unlimited")
+                    Text("Location: "+item.optString("path").let{if(DownloadDestination.contentUri(it)!=null)"Downloads" else it})
                     Text("Editing or retrying a link creates a new public download; existing files and partial data are kept.",style=MaterialTheme.typography.bodySmall)
                 }
             },confirmButton={TextButton(onClick={detail=null;manualDownloadPrompt(owner,privateMode,source,item.optString("name"),item.optLong("total"))}){Text("Edit / retry link")}},dismissButton={TextButton(onClick={detail=null}){Text("Close")}})
@@ -2100,7 +2204,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Browser() {
         BackHandler { if(switching||backupBusy)return@BackHandler; if(panel.isNotEmpty())dismissPanel() else if(overview)overview=false else if(selected?.back==true)selected?.session?.goBack() else finish() }
         LaunchedEffect(panel){if(panel.isEmpty())settingsContext=false}
-        val fullPanel=panel.isNotEmpty()&&panel!="menu"&&panel!="chooseProfile"&&panel!="homepage"&&panel!="tabmeta"
+        val fullPanel=panel.isNotEmpty()&&panel!="menu"&&panel!="pageTools"&&panel!="chooseProfile"&&panel!="homepage"&&panel!="tabmeta"
         val covered=fullPanel||overview
         val transition=remember{Animatable(0f)}
         LaunchedEffect(profile,selected?.id){toolbarHidden=false;transition.snapTo(if(uiMotion(chromeOptions)==0)0f else .14f);transition.animateTo(0f,tween(uiDuration(190,chromeOptions)))}
@@ -2168,7 +2272,7 @@ class MainActivity : ComponentActivity() {
             }
           }
         }
-        if(panel=="menu")BrowserMenu()
+        if(panel=="menu"||panel=="pageTools")BrowserMenu(panel=="pageTools")
         if(panel=="chooseProfile"){
             ModalBottomSheet(onDismissRequest={panel=""},containerColor=MaterialTheme.colorScheme.surface,shape=RoundedCornerShape(topStart=32.dp,topEnd=32.dp)){
                 Column(Modifier.fillMaxWidth().heightIn(max=520.dp).verticalScroll(rememberScrollState()).padding(horizontal=16.dp).padding(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){

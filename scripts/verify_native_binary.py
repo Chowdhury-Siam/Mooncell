@@ -7,8 +7,8 @@ from pathlib import Path
 def verify(path, target):
     with Path(path).open("rb") as f:
         header = f.read(64)
-        if target.endswith("-android"):
-            machine = {"aarch64-linux-android": 183, "x86_64-linux-android": 62}[target]
+        if target.endswith("-android") or target == "x86_64-unknown-linux-gnu":
+            machine = {"aarch64-linux-android": 183, "x86_64-linux-android": 62, "x86_64-unknown-linux-gnu": 62}[target]
             assert len(header) == 64 and header[:6] == b"\x7fELF\x02\x01", "Expected a 64-bit little-endian ELF"
             assert struct.unpack_from("<HH", header, 16) == (3, machine), "Incorrect ELF type or architecture"
         elif target == "x86_64-pc-windows-msvc":

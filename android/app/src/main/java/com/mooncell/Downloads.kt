@@ -311,6 +311,20 @@ object Downloads {
         if(info!=null){val root=File(activity.filesDir,"downloads/profile-$profile").canonicalFile;val file=File(info.getString("partial")).canonicalFile;if(file.path.startsWith(root.path+File.separator))file.delete()}
         NativeCore.call("download_remove","profile" to profile,"id" to id)
     }
+    fun deleteCompleted(activity:MainActivity,profile:Long,privateMode:Boolean,id:Long,path:String){
+        require(!jobs.containsKey(id)){"Wait for the download to finish"}
+        if(privateMode){
+            val record=privateRecords[id]?:error("Download is no longer available")
+            require(id<0&&record.optString("status")=="Completed"&&record.optString("path")==path){"Download location changed"}
+            DownloadDestination.delete(activity,path,true)
+            privateRecords.remove(id,record)
+        }else{
+            require(id>0)
+            val confirmed=NativeCore.call("download_completed_path","profile" to profile,"id" to id,"path" to path) as String
+            DownloadDestination.delete(activity,confirmed)
+            check(NativeCore.call("download_remove_completed","profile" to profile,"id" to id,"path" to confirmed)==true){"File deleted; download record changed. Refresh the list."}
+        }
+    }
     fun completedFile(activity:android.content.Context,path:String):File{
         val file=File(path).canonicalFile
         val root=File(activity.filesDir,"downloads").canonicalFile

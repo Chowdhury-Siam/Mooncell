@@ -26,7 +26,7 @@ runs:
         set -euo pipefail
         # Include the hosted image revision for MSVC/SDK/CRT compatibility.
         # Android cross-compiles against the exact pinned NDK.
-        fingerprint="$( { rustc -vV; cargo -V; echo "$TARGET"; if [[ "$RUNNER_OS" == Windows ]]; then echo "${ImageOS:-windows-2022}-${ImageVersion:-unknown}"; else echo 'ndk-28.2.13676358-api26'; fi; } | sha256sum | cut -d' ' -f1)"
+        fingerprint="$( { rustc -vV; cargo -V; echo "$TARGET"; if [[ "$RUNNER_OS" == Windows ]]; then echo "${ImageOS:-windows-2022}-${ImageVersion:-unknown}"; elif [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then echo "${ImageOS:-ubuntu}-${ImageVersion:-unknown}"; ldd --version | sed -n '1p'; else echo 'ndk-28.2.13676358-api26'; fi; } | sha256sum | cut -d' ' -f1)"
         echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
         echo "host-fingerprint=$( { rustc -vV; cargo -V; } | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
     - name: Restore exact unsigned Rust library
@@ -36,7 +36,7 @@ runs:
       continue-on-error: true
       with:
         path: .ci-native/${{ inputs.target }}
-        key: mooncell-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ steps.compiler.outputs.fingerprint }}-${{ hashFiles('core/Cargo.toml', 'core/Cargo.lock', 'core/src/**', 'core/build.rs', 'core/.cargo/**', '.cargo/**', 'rust-toolchain*', '.github/actions/native-core/action.yml') }}
+        key: mooncell-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ steps.compiler.outputs.fingerprint }}-${{ hashFiles('core/Cargo.toml', 'core/Cargo.lock', 'core/src/**', 'android/app/src/main/assets/blocker/hosts.json', 'core/build.rs', 'core/.cargo/**', '.cargo/**', 'rust-toolchain*', '.github/actions/native-core/action.yml') }}
     - name: Check restored library
       id: validate
       if: steps.binary.outputs.cache-hit == 'true'
@@ -66,7 +66,7 @@ runs:
       continue-on-error: true
       if: inputs.cold != 'true' && steps.validate.outputs.valid != 'true'
     - name: Restore cargo-ndk executable
-      if: runner.os == 'Linux' && inputs.cold != 'true' && steps.validate.outputs.valid != 'true'
+      if: endsWith(inputs.target, '-android') && inputs.cold != 'true' && steps.validate.outputs.valid != 'true'
       uses: actions/cache@v4
       continue-on-error: true
       with:
@@ -112,6 +112,10 @@ runs:
             (cd core && cargo ndk -t "$abi" -p 26 -o "$GITHUB_WORKSPACE/android/app/src/main/jniLibs" build --release --locked)
             cp "android/app/src/main/jniLibs/$abi/libbrowser_core.so" ".ci-native/$TARGET/libbrowser_core.so"
             ;;
+          x86_64-unknown-linux-gnu)
+            cargo build --locked --manifest-path core/Cargo.toml --release --target "$TARGET"
+            cp "core/target/$TARGET/release/libbrowser_core.so" ".ci-native/$TARGET/libbrowser_core.so"
+            ;;
           x86_64-pc-windows-msvc)
             cargo build --locked --manifest-path core/Cargo.toml --release --target "$TARGET"
             cp "core/target/$TARGET/release/browser_core.dll" ".ci-native/$TARGET/browser_core.dll"
@@ -128,6 +132,9 @@ runs:
         case "$TARGET" in
           aarch64-linux-android) abi=arm64-v8a ;;
           x86_64-linux-android) abi=x86_64 ;;
+          x86_64-unknown-linux-gnu)
+            python3 scripts/verify_native_binary.py ".ci-native/$TARGET/libbrowser_core.so" "$TARGET"
+            exit 0 ;;
           x86_64-pc-windows-msvc)
             python scripts/verify_native_binary.py ".ci-native/$TARGET/browser_core.dll" "$TARGET"
             mkdir -p windows/NativeBrowser/native
